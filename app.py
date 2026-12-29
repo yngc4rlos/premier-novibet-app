@@ -1,5 +1,5 @@
 import io
-from datetime import date
+from datetime import date, datetime, timedelta, timezone
 
 import numpy as np
 import pandas as pd
@@ -9,6 +9,13 @@ from scipy.stats import nbinom, poisson
 
 BASE_URL = "https://www.football-data.co.uk"
 ODDS_URL = "https://api.the-odds-api.com/v4/sports/soccer_epl/odds"
+MEXICO_TZ = timezone(timedelta(hours=-6))
+WEEKDAYS = ["Lun", "Mar", "Mié", "Jue", "Vie", "Sáb", "Dom"]
+SCAN_WINDOWS = {
+    "Próximos 3 días (Esta semana)": timedelta(days=3),
+    "Próximas 24 horas (Hoy / Mañana)": timedelta(hours=24),
+    "Todos los partidos disponibles": None,
+}
 LEAGUE_REF = "Promedio Liga"
 N_MATCHES = 8
 REF_SHRINK = 5
@@ -148,16 +155,19 @@ def parse_event(event: dict):
 def upcoming_events():
     try:
         events = load_odds(st.secrets["ODDS_API_KEY"])
-        now = pd.Timestamp.now(tz="UTC")
-        upcoming = [
-            (
-                API_TEAMS.get(e["home_team"], e["home_team"]),
-                API_TEAMS.get(e["away_team"], e["away_team"]),
-                e,
-            )
-            for e in events
-            if pd.Timestamp(e["commence_time"]) > now
-        ]
+        now = datetime.now(timezone.utc)
+        upcoming = []
+        for event in events:
+            kickoff = datetime.fromisoformat(event["commence_time"].replace("Z", "+00:00"))
+            if kickoff > now:
+                upcoming.append(
+                    (
+                        API_TEAMS.get(event["home_team"], event["home_team"]),
+                        API_TEAMS.get(event["away_team"], event["away_team"]),
+                        kickoff,
+                        event,
+                    )
+                )
         return upcoming, None
     except (KeyError, FileNotFoundError):
         return [], "API Key o datos de cuotas no disponibles: ingresa las cuotas a mano."
@@ -167,12 +177,17 @@ def upcoming_events():
 
 def match_odds(home: str, away: str):
     events, error = upcoming_events()
-    for event_home, event_away, event in events:
+    for event_home, event_away, _, event in events:
         if (event_home, event_away) == (home, away):
             double, goals, main_line = parse_event(event)
             if double or goals:
                 return double, goals, main_line, None
     return {}, {}, 2.5, error or "Este partido aún no tiene cuotas en la API: ingrésalas a mano."
+
+
+def local_kickoff(kickoff: datetime) -> str:
+    local = kickoff.astimezone(MEXICO_TZ)
+    return f"{WEEKDAYS[local.weekday()]} {local:%d/%m/%Y %H:%M} (CDMX)"
 
 
 def recent(df: pd.DataFrame, column: str, team: str) -> pd.DataFrame:
@@ -257,11 +272,14 @@ def evaluate(market: str, pick: str, prob: float, odds: float, bankroll: float) 
     }
 
 
-def scan(data: pd.DataFrame, bankroll: float, threshold: float):
+def scan(data: pd.DataFrame, bankroll: float, threshold: float, window: timedelta | None):
     events, error = upcoming_events()
+    limit = datetime.now(timezone.utc) + window if window else None
     teams_home, teams_away = set(data["HomeTeam"]), set(data["AwayTeam"])
     rows = []
-    for home, away, event in events:
+    for home, away, kickoff, event in events:
+        if limit and kickoff > limit:
+            continue
         if home not in teams_home or away not in teams_away:
             continue
         lam_h, lam_a = expected(
@@ -279,7 +297,7 @@ def scan(data: pd.DataFrame, bankroll: float, threshold: float):
         for pick in picks:
             r = evaluate(*pick, bankroll)
             if r["ev"] > 0 and r["prob"] >= threshold:
-                rows.append({"Partido": f"{home} vs {away}", **r})
+                rows.append({"home": home, "away": away, "kickoff": kickoff, **r})
     return sorted(rows, key=lambda r: r["edge"], reverse=True), error
 
 
@@ -358,35 +376,34 @@ if data.empty:
 bankroll = st.number_input("Bankroll", min_value=0.0, value=1000.0, step=100.0)
 threshold = st.slider("Prob. alta (%)", 50, 80, 60) / 100
 
-if st.button("🔎 Escanear Jornada", type="primary"):
-    st.session_state["scan"] = not st.session_state.get("scan", False)
+(tab_scan,) = st.tabs(["🔎 Escáner"])
 
-if st.session_state.get("scan"):
-    found, scan_error = scan(data, bankroll, threshold)
-    if scan_error:
-        st.caption(scan_error)
-    elif not found:
-        st.info("Ningún mercado en verde en los próximos partidos.")
-    else:
-        st.dataframe(
-            pd.DataFrame(
-                {
-                    "Partido": r["Partido"],
-                    "Selección": f"{r['market']}: {r['pick']}",
-                    "Edge": f"{r['edge']:+.1%}",
-                    "Cuota": f"{r['odds']:.2f}",
-                    "Prob.": f"{r['prob']:.1%}",
-                    "EV": f"{r['ev']:+.1%}",
-                    "Stake": f"{r['stake']:.2f}",
-                }
-                for r in found
-            ),
-            hide_index=True,
-        )
-        st.caption(
-            "Goles y Doble Oportunidad con mediana de casas EU, sin ajuste de bajas. "
-            "Verifica la cuota en Novibet."
-        )
+with tab_scan:
+    window_label = st.selectbox("Ventana de tiempo", list(SCAN_WINDOWS), index=0)
+
+    if st.button("🔎 Escanear Jornada", type="primary"):
+        st.session_state["scan"] = not st.session_state.get("scan", False)
+
+    if st.session_state.get("scan"):
+        found, scan_error = scan(data, bankroll, threshold, SCAN_WINDOWS[window_label])
+        if scan_error:
+            st.caption(scan_error)
+        elif not found:
+            st.info("Ningún mercado en verde en esta ventana.")
+        else:
+            for r in found:
+                with st.container(border=True):
+                    st.markdown(f"**🟢 {r['home']} vs {r['away']}**")
+                    st.caption(f"📅 {local_kickoff(r['kickoff'])}")
+                    st.markdown(
+                        f"**{r['market']}: {r['pick']}** @ {r['odds']:.2f}  \n"
+                        f"Modelo {r['prob']:.1%} | Edge {r['edge']:+.1%} | EV {r['ev']:+.1%}  \n"
+                        f"Stake sugerido (25% Kelly) **{r['stake']:.2f}**"
+                    )
+            st.caption(
+                "Goles y Doble Oportunidad con mediana de casas EU, sin ajuste de bajas. "
+                "Verifica la cuota en Novibet."
+            )
 
 teams = sorted(set(data["HomeTeam"]) | set(data["AwayTeam"]))
 home_team = st.selectbox("Equipo Local", teams)
