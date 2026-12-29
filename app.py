@@ -8,11 +8,30 @@ import streamlit as st
 from scipy.stats import nbinom, poisson
 
 BASE_URL = "https://www.football-data.co.uk"
+ODDS_URL = "https://api.the-odds-api.com/v4/sports/soccer_epl/odds"
 LEAGUE_REF = "Promedio Liga"
 N_MATCHES = 8
 REF_SHRINK = 5
 KELLY_FRACTION = 0.25
+GOAL_LINES = [0.5, 1.5, 2.5, 3.5, 4.5, 5.5]
 REQUIRED = ["Date", "HomeTeam", "AwayTeam", "FTHG", "FTAG", "HC", "AC", "HY", "AY", "HR", "AR"]
+API_TEAMS = {
+    "AFC Bournemouth": "Bournemouth",
+    "Brighton and Hove Albion": "Brighton",
+    "Brighton & Hove Albion": "Brighton",
+    "Coventry City": "Coventry",
+    "Hull City": "Hull",
+    "Ipswich Town": "Ipswich",
+    "Leeds United": "Leeds",
+    "Leicester City": "Leicester",
+    "Manchester City": "Man City",
+    "Manchester United": "Man United",
+    "Newcastle United": "Newcastle",
+    "Nottingham Forest": "Nott'm Forest",
+    "Tottenham Hotspur": "Tottenham",
+    "West Ham United": "West Ham",
+    "Wolverhampton Wanderers": "Wolves",
+}
 
 st.set_page_config(page_title="PL Value Novibet", page_icon="⚽", layout="centered")
 
@@ -54,6 +73,18 @@ def load_fixtures() -> pd.DataFrame:
     return df[["Date", "HomeTeam", "AwayTeam", "Referee"]]
 
 
+@st.cache_data(ttl=21600, show_spinner="Cargando cuotas...")
+def load_odds(api_key: str) -> list:
+    response = requests.get(
+        ODDS_URL,
+        headers={"x-api-key": api_key},
+        params={"regions": "eu", "markets": "h2h,totals", "oddsFormat": "decimal"},
+        timeout=20,
+    )
+    response.raise_for_status()
+    return response.json()
+
+
 def designated_referee(home: str, away: str):
     try:
         fixtures = load_fixtures()
@@ -67,6 +98,63 @@ def designated_referee(home: str, away: str):
     if match.empty:
         return None
     return str(match.iloc[0]["Referee"]).strip() or None
+
+
+def team_name(name: str) -> str:
+    return API_TEAMS.get(name, name)
+
+
+def median_odds(values: list) -> float:
+    return max(round(float(np.median(values)), 2), 1.01)
+
+
+def parse_event(event: dict):
+    h2h = {"1": [], "X": [], "2": []}
+    totals = {}
+    names = {event["home_team"]: "1", "Draw": "X", event["away_team"]: "2"}
+    for bookmaker in event.get("bookmakers", []):
+        for market in bookmaker.get("markets", []):
+            for outcome in market.get("outcomes", []):
+                if market["key"] == "h2h" and outcome["name"] in names:
+                    h2h[names[outcome["name"]]].append(outcome["price"])
+                elif market["key"] == "totals" and outcome.get("point") in GOAL_LINES:
+                    sides = totals.setdefault(outcome["point"], {"Over": [], "Under": []})
+                    sides[outcome["name"]].append(outcome["price"])
+
+    double = {}
+    if all(h2h.values()):
+        implied = {k: 1 / median_odds(v) for k, v in h2h.items()}
+        for pick in ("1X", "X2", "12"):
+            double[pick] = max(round(1 / (implied[pick[0]] + implied[pick[1]]), 2), 1.01)
+
+    goals = {
+        line: (median_odds(s["Over"]), median_odds(s["Under"]))
+        for line, s in totals.items()
+        if s["Over"] and s["Under"]
+    }
+    main_line = max(goals, key=lambda line: len(totals[line]["Over"])) if goals else 2.5
+    return double, goals, main_line
+
+
+def match_odds(home: str, away: str):
+    empty = ({}, {}, 2.5)
+    try:
+        events = load_odds(st.secrets["ODDS_API_KEY"])
+        now = pd.Timestamp.now(tz="UTC")
+        for event in events:
+            if (
+                team_name(event["home_team"]) == home
+                and team_name(event["away_team"]) == away
+                and pd.Timestamp(event["commence_time"]) > now
+            ):
+                double, goals, main_line = parse_event(event)
+                if double or goals:
+                    return double, goals, main_line, None
+    except (KeyError, FileNotFoundError):
+        return *empty, "API Key o datos de cuotas no disponibles: ingresa las cuotas a mano."
+    except (requests.RequestException, ValueError, TypeError):
+        return *empty, "The Odds API no respondió: ingresa las cuotas a mano."
+    return *empty, "Este partido aún no tiene cuotas en la API: ingrésalas a mano."
 
 
 def recent(df: pd.DataFrame, column: str, team: str) -> pd.DataFrame:
@@ -114,21 +202,32 @@ def evaluate(market: str, pick: str, prob: float, odds: float, bankroll: float) 
     }
 
 
-def odds_input(container, label: str, key: str):
+def odds_input(container, label: str, key: str, value: float | None = None):
     return container.number_input(
-        label, min_value=1.01, value=None, step=0.05, format="%.2f", key=key
+        label, min_value=1.01, value=value, step=0.05, format="%.2f", key=f"{key}_{value}"
     )
 
 
-def over_under(market: str, mu: float, lines: list, default: float, phi: float, match: str):
-    line = st.selectbox("Línea", lines, index=lines.index(default), key=f"line_{market}")
+def over_under(
+    market: str,
+    mu: float,
+    lines: list,
+    default: float,
+    phi: float,
+    match: str,
+    prefill: dict | None = None,
+):
+    line = st.selectbox(
+        "Línea", lines, index=lines.index(default), key=f"line_{market}_{match}_{default}"
+    )
     p_over = over_probability(mu, line, phi)
     st.caption(f"Esperado: {mu:.2f} | Más: {p_over:.1%} | Menos: {1 - p_over:.1%}")
+    values = (prefill or {}).get(line, (None, None))
     left, right = st.columns(2)
     picks = [(left, f"Más de {line}", p_over), (right, f"Menos de {line}", 1 - p_over)]
     return [
-        (market, pick, prob, odds_input(col, pick, f"{match}_{market}_{pick}"))
-        for col, pick, prob in picks
+        (market, pick, prob, odds_input(col, pick, f"{match}_{market}_{pick}", value))
+        for (col, pick, prob), value in zip(picks, values)
     ]
 
 
@@ -186,18 +285,23 @@ ref_average = (ref_total + REF_SHRINK * league_cards) / (len(ref_games) + REF_SH
 cards_mu = max(card_base * ref_average / max(league_cards, 0.01), 0.05)
 
 st.subheader("Cuotas Novibet")
+double_odds, goal_odds, goal_line, odds_notice = match_odds(home_team, away_team)
+st.caption(
+    odds_notice
+    or "Goles y Doble Oportunidad: mediana de casas EU. Ajusta a la cuota exacta de Novibet."
+)
 selections = []
 
 with st.expander("🥅 Goles", expanded=True):
     selections += over_under(
-        "Goles", goals_h + goals_a, [0.5, 1.5, 2.5, 3.5, 4.5, 5.5], 2.5, 1.0, match_id
+        "Goles", goals_h + goals_a, GOAL_LINES, goal_line, 1.0, match_id, goal_odds
     )
 
 with st.expander("🤝 Doble Oportunidad"):
     probabilities = double_chance(goals_h, goals_a)
     st.caption(" | ".join(f"{k}: {v:.1%}" for k, v in probabilities.items()))
     for column, (pick, prob) in zip(st.columns(3), probabilities.items()):
-        odds = odds_input(column, pick, f"{match_id}_dc_{pick}")
+        odds = odds_input(column, pick, f"{match_id}_dc_{pick}", double_odds.get(pick))
         selections.append(("Doble Oportunidad", pick, prob, odds))
 
 with st.expander("🚩 Córners"):
