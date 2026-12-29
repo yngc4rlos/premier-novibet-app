@@ -1,3 +1,4 @@
+import base64
 import io
 from datetime import date, datetime, timedelta, timezone
 from zoneinfo import ZoneInfo
@@ -10,6 +11,7 @@ from scipy.stats import nbinom, poisson
 
 BASE_URL = "https://www.football-data.co.uk"
 ODDS_URL = "https://api.the-odds-api.com/v4/sports/soccer_epl/odds"
+GITHUB_URL = "https://api.github.com/repos/{repo}/contents/bitacora.csv"
 MEXICO_TZ = ZoneInfo("America/Monterrey")
 SCAN_WINDOWS = {
     "Esta semana (Próximos 3 días)": timedelta(days=3),
@@ -30,6 +32,7 @@ LOG_COLUMNS = [
     "ID", "Fecha", "Local", "Visita", "Árbitro", "Mercado", "Selección",
     "Cuota", "Prob. modelo", "EV", "Stake", "Resultado",
 ]
+NUMERIC_COLUMNS = ["Cuota", "Prob. modelo", "EV", "Stake"]
 REQUIRED = ["Date", "HomeTeam", "AwayTeam", "FTHG", "FTAG", "HC", "AC", "HY", "AY", "HR", "AR"]
 API_TEAMS = {
     "AFC Bournemouth": "Bournemouth",
@@ -311,19 +314,131 @@ def scan(data: pd.DataFrame, bankroll: float, threshold: float, window: timedelt
     return sorted(rows, key=lambda x: x["prob_model"], reverse=True), error
 
 
+def empty_log() -> pd.DataFrame:
+    return pd.DataFrame(columns=LOG_COLUMNS)
+
+
+def parse_log(raw: bytes) -> pd.DataFrame:
+    text = raw.decode("utf-8-sig")
+    if len(text.strip().splitlines()) < 2:
+        return empty_log()
+    df = pd.read_csv(io.StringIO(text), dtype={"ID": str})[LOG_COLUMNS].copy()
+    for column in LOG_COLUMNS:
+        if column in NUMERIC_COLUMNS:
+            df[column] = pd.to_numeric(df[column])
+        else:
+            df[column] = df[column].fillna("").astype(str)
+    return df
+
+
+def combine_logs(base: pd.DataFrame, new: pd.DataFrame) -> pd.DataFrame:
+    frames = [frame for frame in (base, new) if not frame.empty]
+    if not frames:
+        return empty_log()
+    merged = pd.concat(frames, ignore_index=True)
+    return merged.drop_duplicates("ID", keep="last").reset_index(drop=True)
+
+
+def github_request(method: str, **kwargs) -> requests.Response:
+    return requests.request(
+        method,
+        GITHUB_URL.format(repo=st.secrets["GITHUB_REPO"]),
+        headers={
+            "Authorization": f"token {st.secrets['GITHUB_TOKEN']}",
+            "Accept": "application/vnd.github+json",
+        },
+        timeout=20,
+        **kwargs,
+    )
+
+
+def read_bitacora_from_github():
+    response = github_request("GET")
+    response.raise_for_status()
+    payload = response.json()
+    if payload.get("encoding") != "base64":
+        raise ValueError("Formato no soportado")
+    return parse_log(base64.b64decode(payload["content"])), payload["sha"]
+
+
+def github_error(error: Exception) -> str:
+    if isinstance(error, requests.HTTPError):
+        return f"GitHub respondió {error.response.status_code}: revisa token, repositorio y archivo."
+    if isinstance(error, requests.RequestException):
+        return "No hubo conexión con GitHub."
+    if isinstance(error, (KeyError, FileNotFoundError)):
+        return "Faltan GITHUB_TOKEN, GITHUB_REPO o columnas en bitacora.csv."
+    return "bitacora.csv tiene un formato no válido."
+
+
+def load_bitacora():
+    if st.session_state["synced"]:
+        return
+    try:
+        remote, _ = read_bitacora_from_github()
+    except (requests.RequestException, KeyError, FileNotFoundError, ValueError) as error:
+        st.warning(github_error(error))
+        return
+    st.session_state["bitacora"] = combine_logs(remote, st.session_state["bitacora"])
+    st.session_state["synced"] = True
+    st.session_state["log_version"] += 1
+
+
+def save_bitacora_to_github(df: pd.DataFrame) -> bool:
+    removed = st.session_state["removed"]
+    try:
+        for _ in range(3):
+            remote, sha = read_bitacora_from_github()
+            merged = combine_logs(remote, df)
+            merged = merged[~merged["ID"].isin(removed)].reset_index(drop=True)
+            content = merged.to_csv(index=False).encode("utf-8-sig")
+            response = github_request(
+                "PUT",
+                json={
+                    "message": "Actualizar bitacora.csv",
+                    "content": base64.b64encode(content).decode("ascii"),
+                    "sha": sha,
+                },
+            )
+            if response.status_code != 409:
+                break
+        response.raise_for_status()
+    except (requests.RequestException, KeyError, FileNotFoundError, ValueError) as error:
+        st.error(f"No se guardó en GitHub. {github_error(error)}")
+        st.toast("⚠️ Cambios pendientes de guardar")
+        return False
+    st.session_state["bitacora"] = merged
+    st.session_state["dirty"].clear()
+    st.session_state["removed"].clear()
+    st.session_state["synced"] = True
+    st.session_state["log_version"] += 1
+    st.toast("✅ Guardado en GitHub")
+    return True
+
+
+def sync_pending():
+    log = st.session_state["bitacora"]
+    save_bitacora_to_github(log[log["ID"].isin(st.session_state["dirty"])])
+
+
 def apply_edits(key: str):
     log = st.session_state["bitacora"]
     for row, changes in st.session_state[key]["edited_rows"].items():
+        index = log.index[int(row)]
+        st.session_state["dirty"].add(log.at[index, "ID"])
         for column, value in changes.items():
-            log.loc[log.index[int(row)], column] = value
-    st.session_state["bitacora"] = log[log["Resultado"] != "Eliminar"].reset_index(drop=True)
+            log.at[index, column] = value
+    deleted = set(log.loc[log["Resultado"] == "Eliminar", "ID"])
+    st.session_state["removed"] |= deleted
+    st.session_state["dirty"] -= deleted
+    st.session_state["bitacora"] = log[~log["ID"].isin(deleted)].reset_index(drop=True)
     st.session_state["log_version"] += 1
 
 
 def merge_log(new: pd.DataFrame):
-    current = st.session_state["bitacora"]
-    merged = new if current.empty else pd.concat([current, new], ignore_index=True)
-    st.session_state["bitacora"] = merged.drop_duplicates("ID", keep="last").reset_index(drop=True)
+    st.session_state["bitacora"] = combine_logs(st.session_state["bitacora"], new)
+    st.session_state["dirty"] |= set(new["ID"])
+    st.session_state["removed"] -= set(new["ID"])
     st.session_state["log_version"] += 1
 
 
@@ -344,15 +459,12 @@ def register(entry_id: str, home: str, away: str, referee: str, r: dict):
         "Resultado": "Pendiente",
     }
     merge_log(pd.DataFrame([row]))
-    st.toast("Registrado en la bitácora")
+    sync_pending()
 
 
 def import_backup(file):
     try:
-        backup = pd.read_csv(file, encoding="utf-8-sig", dtype={"ID": str})
-        backup = backup[LOG_COLUMNS].copy()
-        for column in ("Cuota", "Prob. modelo", "EV", "Stake"):
-            backup[column] = pd.to_numeric(backup[column])
+        backup = parse_log(file.getvalue())
     except (KeyError, ValueError, pd.errors.ParserError):
         st.error("El archivo no es un respaldo válido de la bitácora.")
         return
@@ -601,7 +713,7 @@ def render_match(data: pd.DataFrame, bankroll: float, threshold: float):
             )
             if st.checkbox("Añadir a combinada", key=f"parlay_{entry_key}"):
                 parlay.append((r["market"], r["pick"], r["prob_model"], r["odds"]))
-            if st.button("Registrar", key=f"log_{entry_key}"):
+            if st.button("Guardar en Bitácora", key=f"log_{entry_key}"):
                 register(entry_key, home_team, away_team, referee, r)
 
     st.caption(
@@ -638,9 +750,14 @@ def render_log():
         st.session_state["uploaded_id"] = uploaded.file_id
         import_backup(uploaded)
 
+    pending = len(st.session_state["dirty"]) + len(st.session_state["removed"])
+    if pending:
+        st.warning(f"Cambios sin guardar: {pending}")
+    st.button("💾 Guardar Cambios", type="primary", on_click=sync_pending)
+
     log = st.session_state["bitacora"]
     if log.empty:
-        st.info("Registra un pick o carga un respaldo.")
+        st.info("La bitácora está vacía.")
         return
 
     editor_key = f"editor_{st.session_state['log_version']}"
@@ -678,10 +795,14 @@ def render_log():
     )
 
 
-st.session_state.setdefault("bitacora", pd.DataFrame(columns=LOG_COLUMNS))
+st.session_state.setdefault("bitacora", empty_log())
 st.session_state.setdefault("log_version", 0)
+st.session_state.setdefault("synced", False)
+st.session_state.setdefault("dirty", set())
+st.session_state.setdefault("removed", set())
 
 st.title("⚽ Premier League Value")
+load_bitacora()
 
 try:
     data = load_data(season_code(date.today()))
