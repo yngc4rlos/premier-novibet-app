@@ -1,5 +1,6 @@
 import io
 from datetime import date, datetime, timedelta, timezone
+from zoneinfo import ZoneInfo
 
 import numpy as np
 import pandas as pd
@@ -9,12 +10,11 @@ from scipy.stats import nbinom, poisson
 
 BASE_URL = "https://www.football-data.co.uk"
 ODDS_URL = "https://api.the-odds-api.com/v4/sports/soccer_epl/odds"
-MEXICO_TZ = timezone(timedelta(hours=-6))
-WEEKDAYS = ["Lun", "Mar", "Mié", "Jue", "Vie", "Sáb", "Dom"]
+MEXICO_TZ = ZoneInfo("America/Monterrey")
 SCAN_WINDOWS = {
-    "Próximos 3 días (Esta semana)": timedelta(days=3),
+    "Esta semana (Próximos 3 días)": timedelta(days=3),
     "Próximas 24 horas (Hoy / Mañana)": timedelta(hours=24),
-    "Todos los partidos disponibles": None,
+    "Todos los disponibles": None,
 }
 LEAGUE_REF = "Promedio Liga"
 N_MATCHES = 8
@@ -177,17 +177,17 @@ def upcoming_events():
 
 def match_odds(home: str, away: str):
     events, error = upcoming_events()
-    for event_home, event_away, _, event in events:
+    for event_home, event_away, kickoff, event in events:
         if (event_home, event_away) == (home, away):
             double, goals, main_line = parse_event(event)
             if double or goals:
-                return double, goals, main_line, None
-    return {}, {}, 2.5, error or "Este partido aún no tiene cuotas en la API: ingrésalas a mano."
+                return double, goals, main_line, kickoff, None
+    notice = error or "Este partido aún no tiene cuotas en la API: ingrésalas a mano."
+    return {}, {}, 2.5, None, notice
 
 
 def local_kickoff(kickoff: datetime) -> str:
-    local = kickoff.astimezone(MEXICO_TZ)
-    return f"{WEEKDAYS[local.weekday()]} {local:%d/%m/%Y %H:%M} (CDMX)"
+    return kickoff.astimezone(MEXICO_TZ).strftime("%d/%m %H:%M")
 
 
 def recent(df: pd.DataFrame, column: str, team: str) -> pd.DataFrame:
@@ -263,7 +263,7 @@ def evaluate(market: str, pick: str, prob: float, odds: float, bankroll: float) 
     return {
         "market": market,
         "pick": pick,
-        "prob": prob,
+        "prob_model": prob,
         "odds": odds,
         "implied": 1 / odds,
         "edge": prob - 1 / odds,
@@ -296,9 +296,9 @@ def scan(data: pd.DataFrame, bankroll: float, threshold: float, window: timedelt
             ]
         for pick in picks:
             r = evaluate(*pick, bankroll)
-            if r["ev"] > 0 and r["prob"] >= threshold:
+            if r["ev"] > 0 and r["prob_model"] >= threshold:
                 rows.append({"home": home, "away": away, "kickoff": kickoff, **r})
-    return sorted(rows, key=lambda r: r["edge"], reverse=True), error
+    return sorted(rows, key=lambda x: x["prob_model"], reverse=True), error
 
 
 def odds_input(container, label: str, key: str, value: float | None = None):
@@ -394,10 +394,11 @@ with tab_scan:
             for r in found:
                 with st.container(border=True):
                     st.markdown(f"**🟢 {r['home']} vs {r['away']}**")
-                    st.caption(f"📅 {local_kickoff(r['kickoff'])}")
+                    st.caption(f"📅 {local_kickoff(r['kickoff'])} (México)")
                     st.markdown(
                         f"**{r['market']}: {r['pick']}** @ {r['odds']:.2f}  \n"
-                        f"Modelo {r['prob']:.1%} | Edge {r['edge']:+.1%} | EV {r['ev']:+.1%}  \n"
+                        f"Modelo **{r['prob_model']:.1%}** | Edge {r['edge']:+.1%} | "
+                        f"EV {r['ev']:+.1%}  \n"
                         f"Stake sugerido (25% Kelly) **{r['stake']:.2f}**"
                     )
             st.caption(
@@ -448,7 +449,9 @@ ref_average = (ref_total + REF_SHRINK * league_cards) / (len(ref_games) + REF_SH
 cards_mu = max(card_base * ref_average / max(league_cards, 0.01), 0.05)
 
 st.subheader("Cuotas Novibet")
-double_odds, goal_odds, goal_line, odds_notice = match_odds(home_team, away_team)
+double_odds, goal_odds, goal_line, kickoff, odds_notice = match_odds(home_team, away_team)
+if kickoff:
+    st.caption(f"📅 {local_kickoff(kickoff)} (México)")
 st.caption(
     odds_notice
     or "Goles y Doble Oportunidad: mediana de casas EU. Ajusta a la cuota exacta de Novibet."
@@ -491,7 +494,7 @@ tab_ranking, tab_log = st.tabs(["📊 Ranking", "📒 Bitácora"])
 with tab_ranking:
     results = sorted(
         (evaluate(m, p, prob, odds, bankroll) for m, p, prob, odds in selections if odds),
-        key=lambda r: r["prob"],
+        key=lambda x: x["prob_model"],
         reverse=True,
     )
     if not results:
@@ -499,7 +502,7 @@ with tab_ranking:
 
     parlay = []
     for r in results:
-        high = r["prob"] >= threshold
+        high = r["prob_model"] >= threshold
         if r["ev"] > 0:
             light = "🟢" if high else "⚪"
             status = "Alta prob. con valor" if high else "Valor con prob. baja"
@@ -510,12 +513,12 @@ with tab_ranking:
         with st.container(border=True):
             st.markdown(f"**{light} {r['market']}: {r['pick']}** @ {r['odds']:.2f}")
             st.markdown(
-                f"Modelo **{r['prob']:.1%}** | Implícita {r['implied']:.1%}  \n"
+                f"Modelo **{r['prob_model']:.1%}** | Implícita {r['implied']:.1%}  \n"
                 f"Edge {r['edge']:+.1%} | EV {r['ev']:+.1%}  \n"
                 f"{status} | Stake sugerido (25% Kelly) **{r['stake']:.2f}**"
             )
             if st.checkbox("Añadir a combinada", key=f"parlay_{entry_key}"):
-                parlay.append((r["market"], r["pick"], r["prob"], r["odds"]))
+                parlay.append((r["market"], r["pick"], r["prob_model"], r["odds"]))
             if st.button("Registrar", key=f"log_{entry_key}"):
                 merge_log(
                     pd.DataFrame(
@@ -529,7 +532,7 @@ with tab_ranking:
                                 "Mercado": r["market"],
                                 "Selección": r["pick"],
                                 "Cuota": r["odds"],
-                                "Prob. modelo": round(r["prob"], 4),
+                                "Prob. modelo": round(r["prob_model"], 4),
                                 "EV": round(r["ev"], 4),
                                 "Stake": round(r["stake"], 2),
                                 "Resultado": "Pendiente",
