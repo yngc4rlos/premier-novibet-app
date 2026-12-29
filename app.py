@@ -7,6 +7,8 @@ import requests
 import streamlit as st
 from scipy.stats import nbinom, poisson
 
+BASE_URL = "https://www.football-data.co.uk"
+LEAGUE_REF = "Promedio Liga"
 N_MATCHES = 8
 REF_SHRINK = 5
 KELLY_FRACTION = 0.25
@@ -20,17 +22,20 @@ def season_code(today: date) -> str:
     return f"{start % 100:02d}{(start + 1) % 100:02d}"
 
 
-@st.cache_data(ttl=43200, show_spinner="Cargando datos...")
-def load_data(season: str) -> pd.DataFrame:
-    url = f"https://www.football-data.co.uk/mmz4281/{season}/E0.csv"
+def fetch_csv(url: str) -> pd.DataFrame:
     response = requests.get(url, headers={"User-Agent": "Mozilla/5.0"}, timeout=20)
     response.raise_for_status()
-    df = pd.read_csv(
+    return pd.read_csv(
         io.BytesIO(response.content),
         encoding="utf-8-sig",
         encoding_errors="replace",
         on_bad_lines="skip",
     )
+
+
+@st.cache_data(ttl=43200, show_spinner="Cargando datos...")
+def load_data(season: str) -> pd.DataFrame:
+    df = fetch_csv(f"{BASE_URL}/mmz4281/{season}/E0.csv")
     df = df.dropna(subset=REQUIRED).copy()
     df["Date"] = pd.to_datetime(df["Date"], dayfirst=True, format="mixed")
     df["Cards_H"] = df["HY"] + df["HR"]
@@ -39,6 +44,29 @@ def load_data(season: str) -> pd.DataFrame:
         df["Referee"] = np.nan
     df["Referee"] = df["Referee"].str.strip()
     return df.sort_values("Date")
+
+
+@st.cache_data(ttl=3600, show_spinner="Buscando árbitro...")
+def load_fixtures() -> pd.DataFrame:
+    df = fetch_csv(f"{BASE_URL}/fixtures.csv")
+    df = df[df["Div"] == "E0"].dropna(subset=["Date", "HomeTeam", "AwayTeam"]).copy()
+    df["Date"] = pd.to_datetime(df["Date"], dayfirst=True, format="mixed")
+    return df[["Date", "HomeTeam", "AwayTeam", "Referee"]]
+
+
+def designated_referee(home: str, away: str):
+    try:
+        fixtures = load_fixtures()
+    except (requests.RequestException, pd.errors.ParserError, KeyError, ValueError):
+        return None
+    match = fixtures[
+        (fixtures["HomeTeam"] == home)
+        & (fixtures["AwayTeam"] == away)
+        & (fixtures["Date"] >= pd.Timestamp(date.today()))
+    ].dropna(subset=["Referee"])
+    if match.empty:
+        return None
+    return str(match.iloc[0]["Referee"]).strip() or None
 
 
 def recent(df: pd.DataFrame, column: str, team: str) -> pd.DataFrame:
@@ -119,8 +147,23 @@ if data.empty:
 teams = sorted(set(data["HomeTeam"]) | set(data["AwayTeam"]))
 home_team = st.selectbox("Equipo Local", teams)
 away_team = st.selectbox("Equipo Visita", [t for t in teams if t != home_team])
-referees = sorted(data["Referee"].dropna().unique())
-referee = st.selectbox("Árbitro", ["Promedio de liga"] + referees)
+
+designated = designated_referee(home_team, away_team)
+referees = set(data["Referee"].dropna())
+if designated:
+    referees.add(designated)
+options = [LEAGUE_REF] + sorted(referees)
+referee = st.selectbox(
+    "Árbitro",
+    options,
+    index=options.index(designated) if designated else 0,
+    key=f"ref_{home_team}_{away_team}_{designated}",
+)
+st.caption(
+    f"Designado en fixtures.csv: {designated}"
+    if designated
+    else "Árbitro aún no publicado: puedes elegirlo manualmente."
+)
 
 col_bank, col_threshold = st.columns(2)
 bankroll = col_bank.number_input("Bankroll", min_value=0.0, value=1000.0, step=100.0)
@@ -164,6 +207,14 @@ with st.expander("🚩 Córners"):
     )
 
 with st.expander("🟨 Tarjetas"):
+    if referee == LEAGUE_REF:
+        st.caption(f"Promedio de liga: {league_cards:.2f} tarjetas por partido")
+    elif ref_games.empty:
+        st.caption(f"{referee}: sin partidos esta temporada, se usa el promedio de liga")
+    else:
+        st.caption(
+            f"{referee}: {ref_total / len(ref_games):.2f} tarjetas en {len(ref_games)} partidos"
+        )
     selections += over_under(
         "Tarjetas", cards_mu, [1.5, 2.5, 3.5, 4.5, 5.5, 6.5], 3.5, 1.0, match_id
     )
