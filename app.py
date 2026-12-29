@@ -14,6 +14,15 @@ N_MATCHES = 8
 REF_SHRINK = 5
 KELLY_FRACTION = 0.25
 GOAL_LINES = [0.5, 1.5, 2.5, 3.5, 4.5, 5.5]
+NORMAL = "Normal (0%)"
+NO_ATTACK = "Baja ofensiva clave (-12% goles esperados)"
+NO_DEFENSE = "Baja defensiva clave (+12% goles concedidos)"
+ADJUSTMENTS = [NORMAL, NO_ATTACK, NO_DEFENSE]
+RESULTS = ["Pendiente", "Ganada", "Perdida", "Nula", "Eliminar"]
+LOG_COLUMNS = [
+    "ID", "Fecha", "Local", "Visita", "Árbitro", "Mercado", "Selección",
+    "Cuota", "Prob. modelo", "EV", "Stake", "Resultado",
+]
 REQUIRED = ["Date", "HomeTeam", "AwayTeam", "FTHG", "FTAG", "HC", "AC", "HY", "AY", "HR", "AR"]
 API_TEAMS = {
     "AFC Bournemouth": "Bournemouth",
@@ -34,6 +43,10 @@ API_TEAMS = {
 }
 
 st.set_page_config(page_title="PL Value Novibet", page_icon="⚽", layout="centered")
+st.markdown(
+    "<style>.stButton button,.stDownloadButton button{width:100%;min-height:3rem}</style>",
+    unsafe_allow_html=True,
+)
 
 
 def season_code(today: date) -> str:
@@ -100,10 +113,6 @@ def designated_referee(home: str, away: str):
     return str(match.iloc[0]["Referee"]).strip() or None
 
 
-def team_name(name: str) -> str:
-    return API_TEAMS.get(name, name)
-
-
 def median_odds(values: list) -> float:
     return max(round(float(np.median(values)), 2), 1.01)
 
@@ -136,25 +145,34 @@ def parse_event(event: dict):
     return double, goals, main_line
 
 
-def match_odds(home: str, away: str):
-    empty = ({}, {}, 2.5)
+def upcoming_events():
     try:
         events = load_odds(st.secrets["ODDS_API_KEY"])
         now = pd.Timestamp.now(tz="UTC")
-        for event in events:
-            if (
-                team_name(event["home_team"]) == home
-                and team_name(event["away_team"]) == away
-                and pd.Timestamp(event["commence_time"]) > now
-            ):
-                double, goals, main_line = parse_event(event)
-                if double or goals:
-                    return double, goals, main_line, None
+        upcoming = [
+            (
+                API_TEAMS.get(e["home_team"], e["home_team"]),
+                API_TEAMS.get(e["away_team"], e["away_team"]),
+                e,
+            )
+            for e in events
+            if pd.Timestamp(e["commence_time"]) > now
+        ]
+        return upcoming, None
     except (KeyError, FileNotFoundError):
-        return *empty, "API Key o datos de cuotas no disponibles: ingresa las cuotas a mano."
+        return [], "API Key o datos de cuotas no disponibles: ingresa las cuotas a mano."
     except (requests.RequestException, ValueError, TypeError):
-        return *empty, "The Odds API no respondió: ingresa las cuotas a mano."
-    return *empty, "Este partido aún no tiene cuotas en la API: ingrésalas a mano."
+        return [], "The Odds API no respondió: ingresa las cuotas a mano."
+
+
+def match_odds(home: str, away: str):
+    events, error = upcoming_events()
+    for event_home, event_away, event in events:
+        if (event_home, event_away) == (home, away):
+            double, goals, main_line = parse_event(event)
+            if double or goals:
+                return double, goals, main_line, None
+    return {}, {}, 2.5, error or "Este partido aún no tiene cuotas en la API: ingrésalas a mano."
 
 
 def recent(df: pd.DataFrame, column: str, team: str) -> pd.DataFrame:
@@ -176,15 +194,52 @@ def over_probability(mu: float, line: float, phi: float = 1.0) -> float:
     return float(poisson.sf(k, mu))
 
 
-def double_chance(lam_h: float, lam_a: float) -> dict:
+def score_matrix(lam_h: float, lam_a: float) -> np.ndarray:
     goals = np.arange(11)
     matrix = np.outer(poisson.pmf(goals, lam_h), poisson.pmf(goals, lam_a))
-    matrix /= matrix.sum()
+    return matrix / matrix.sum()
+
+
+def double_chance(lam_h: float, lam_a: float) -> dict:
+    matrix = score_matrix(lam_h, lam_a)
     return {
         "1X": float(np.tril(matrix).sum()),
         "X2": float(np.triu(matrix).sum()),
         "12": float(1 - np.trace(matrix)),
     }
+
+
+def joint_probability(legs: list, lam_h: float, lam_a: float) -> float:
+    matrix = score_matrix(lam_h, lam_a)
+    i, j = np.indices(matrix.shape)
+    mask = np.ones(matrix.shape, dtype=bool)
+    independent, used = 1.0, set()
+    for market, pick, prob, _ in legs:
+        if market == "Goles":
+            line = float(pick.split()[-1])
+            mask &= (i + j > line) if pick.startswith("Más") else (i + j < line)
+        elif market == "Doble Oportunidad":
+            mask &= {"1X": i >= j, "X2": j >= i, "12": i != j}[pick]
+        else:
+            if market in used:
+                return 0.0
+            used.add(market)
+            independent *= prob
+    return float(matrix[mask].sum()) * independent
+
+
+def negative_correlation(legs: list, lam_h: float, lam_a: float) -> bool:
+    score_legs = [leg for leg in legs if leg[0] in ("Goles", "Doble Oportunidad")]
+    separate = np.prod([joint_probability([leg], lam_h, lam_a) for leg in score_legs])
+    if len(score_legs) > 1 and joint_probability(score_legs, lam_h, lam_a) < 0.97 * separate:
+        return True
+    favorite = "1X" if lam_h >= lam_a else "X2"
+    backs_favorite = any(m == "Doble Oportunidad" and p == favorite for m, p, _, _ in legs)
+    high_corners = any(
+        m == "Córners" and p.startswith("Más") and float(p.split()[-1]) >= 10.5
+        for m, p, _, _ in legs
+    )
+    return backs_favorite and high_corners
 
 
 def evaluate(market: str, pick: str, prob: float, odds: float, bankroll: float) -> dict:
@@ -200,6 +255,32 @@ def evaluate(market: str, pick: str, prob: float, odds: float, bankroll: float) 
         "ev": ev,
         "stake": bankroll * kelly * KELLY_FRACTION,
     }
+
+
+def scan(data: pd.DataFrame, bankroll: float, threshold: float):
+    events, error = upcoming_events()
+    teams_home, teams_away = set(data["HomeTeam"]), set(data["AwayTeam"])
+    rows = []
+    for home, away, event in events:
+        if home not in teams_home or away not in teams_away:
+            continue
+        lam_h, lam_a = expected(
+            recent(data, "HomeTeam", home), recent(data, "AwayTeam", away), data, "FTHG", "FTAG"
+        )
+        double, goals, _ = parse_event(event)
+        probabilities = double_chance(lam_h, lam_a)
+        picks = [("Doble Oportunidad", k, probabilities[k], v) for k, v in double.items()]
+        for line, (over, under) in goals.items():
+            p_over = over_probability(lam_h + lam_a, line)
+            picks += [
+                ("Goles", f"Más de {line}", p_over, over),
+                ("Goles", f"Menos de {line}", 1 - p_over, under),
+            ]
+        for pick in picks:
+            r = evaluate(*pick, bankroll)
+            if r["ev"] > 0 and r["prob"] >= threshold:
+                rows.append({"Partido": f"{home} vs {away}", **r})
+    return sorted(rows, key=lambda r: r["edge"], reverse=True), error
 
 
 def odds_input(container, label: str, key: str, value: float | None = None):
@@ -231,6 +312,37 @@ def over_under(
     ]
 
 
+def apply_edits(key: str):
+    log = st.session_state["log_df"]
+    for row, changes in st.session_state[key]["edited_rows"].items():
+        for column, value in changes.items():
+            log.loc[log.index[int(row)], column] = value
+    st.session_state["log_df"] = log[log["Resultado"] != "Eliminar"].reset_index(drop=True)
+    st.session_state["log_version"] += 1
+
+
+def merge_log(new: pd.DataFrame):
+    current = st.session_state["log_df"]
+    merged = new if current.empty else pd.concat([current, new], ignore_index=True)
+    st.session_state["log_df"] = merged.drop_duplicates("ID", keep="last").reset_index(drop=True)
+    st.session_state["log_version"] += 1
+
+
+def import_backup(file):
+    try:
+        backup = pd.read_csv(file, encoding="utf-8-sig", dtype={"ID": str})
+        backup = backup[LOG_COLUMNS].copy()
+        for column in ("Cuota", "Prob. modelo", "EV", "Stake"):
+            backup[column] = pd.to_numeric(backup[column])
+    except (KeyError, ValueError, pd.errors.ParserError):
+        st.error("El archivo no es un respaldo válido de la bitácora.")
+        return
+    merge_log(backup)
+
+
+st.session_state.setdefault("log_df", pd.DataFrame(columns=LOG_COLUMNS))
+st.session_state.setdefault("log_version", 0)
+
 st.title("⚽ Premier League Value")
 
 try:
@@ -243,9 +355,46 @@ if data.empty:
     st.warning("La temporada actual aún no tiene partidos.")
     st.stop()
 
+bankroll = st.number_input("Bankroll", min_value=0.0, value=1000.0, step=100.0)
+threshold = st.slider("Prob. alta (%)", 50, 80, 60) / 100
+
+if st.button("🔎 Escanear Jornada", type="primary"):
+    st.session_state["scan"] = not st.session_state.get("scan", False)
+
+if st.session_state.get("scan"):
+    found, scan_error = scan(data, bankroll, threshold)
+    if scan_error:
+        st.caption(scan_error)
+    elif not found:
+        st.info("Ningún mercado en verde en los próximos partidos.")
+    else:
+        st.dataframe(
+            pd.DataFrame(
+                {
+                    "Partido": r["Partido"],
+                    "Selección": f"{r['market']}: {r['pick']}",
+                    "Edge": f"{r['edge']:+.1%}",
+                    "Cuota": f"{r['odds']:.2f}",
+                    "Prob.": f"{r['prob']:.1%}",
+                    "EV": f"{r['ev']:+.1%}",
+                    "Stake": f"{r['stake']:.2f}",
+                }
+                for r in found
+            ),
+            hide_index=True,
+        )
+        st.caption(
+            "Goles y Doble Oportunidad con mediana de casas EU, sin ajuste de bajas. "
+            "Verifica la cuota en Novibet."
+        )
+
 teams = sorted(set(data["HomeTeam"]) | set(data["AwayTeam"]))
 home_team = st.selectbox("Equipo Local", teams)
 away_team = st.selectbox("Equipo Visita", [t for t in teams if t != home_team])
+match_id = f"{home_team}_{away_team}"
+
+home_adj = st.selectbox(f"Bajas: {home_team}", ADJUSTMENTS, key=f"adj_h_{match_id}")
+away_adj = st.selectbox(f"Bajas: {away_team}", ADJUSTMENTS, key=f"adj_a_{match_id}")
 
 designated = designated_referee(home_team, away_team)
 referees = set(data["Referee"].dropna())
@@ -256,7 +405,7 @@ referee = st.selectbox(
     "Árbitro",
     options,
     index=options.index(designated) if designated else 0,
-    key=f"ref_{home_team}_{away_team}_{designated}",
+    key=f"ref_{match_id}_{designated}",
 )
 st.caption(
     f"Designado en fixtures.csv: {designated}"
@@ -264,15 +413,12 @@ st.caption(
     else "Árbitro aún no publicado: puedes elegirlo manualmente."
 )
 
-col_bank, col_threshold = st.columns(2)
-bankroll = col_bank.number_input("Bankroll", min_value=0.0, value=1000.0, step=100.0)
-threshold = col_threshold.slider("Prob. alta (%)", 50, 80, 60) / 100
-
 home_games = recent(data, "HomeTeam", home_team)
 away_games = recent(data, "AwayTeam", away_team)
-match_id = f"{home_team}_{away_team}"
 
 goals_h, goals_a = expected(home_games, away_games, data, "FTHG", "FTAG")
+goals_h *= (0.88 if home_adj == NO_ATTACK else 1) * (1.12 if away_adj == NO_DEFENSE else 1)
+goals_a *= (0.88 if away_adj == NO_ATTACK else 1) * (1.12 if home_adj == NO_DEFENSE else 1)
 corners_h, corners_a = expected(home_games, away_games, data, "HC", "AC")
 corner_totals = data["HC"] + data["AC"]
 corner_phi = corner_totals.var() / corner_totals.mean() if len(data) > 1 else 1.0
@@ -324,60 +470,120 @@ with st.expander("🟨 Tarjetas"):
     )
 
 tab_ranking, tab_log = st.tabs(["📊 Ranking", "📒 Bitácora"])
-log = st.session_state.setdefault("log", {})
 
-results = sorted(
-    (evaluate(m, p, prob, odds, bankroll) for m, p, prob, odds in selections if odds),
-    key=lambda r: r["prob"],
-    reverse=True,
-)
+with tab_ranking:
+    results = sorted(
+        (evaluate(m, p, prob, odds, bankroll) for m, p, prob, odds in selections if odds),
+        key=lambda r: r["prob"],
+        reverse=True,
+    )
+    if not results:
+        st.info("Ingresa al menos una cuota para ver el ranking.")
 
-if not results:
-    tab_ranking.info("Ingresa al menos una cuota para ver el ranking.")
-
-for r in results:
-    high = r["prob"] >= threshold
-    if r["ev"] > 0:
-        light = "🟢" if high else "⚪"
-        status = "Alta prob. con valor" if high else "Valor con prob. baja"
-    else:
-        light = "🟡" if high else "🔴"
-        status = "Alta prob. sin valor" if high else "Sin valor"
-    with tab_ranking.container(border=True):
-        st.markdown(f"**{light} {r['market']}: {r['pick']}** @ {r['odds']:.2f}")
-        st.markdown(
-            f"Modelo **{r['prob']:.1%}** | Implícita {r['implied']:.1%}  \n"
-            f"Edge {r['edge']:+.1%} | EV {r['ev']:+.1%}  \n"
-            f"{status} | Stake sugerido (25% Kelly) **{r['stake']:.2f}**"
-        )
+    parlay = []
+    for r in results:
+        high = r["prob"] >= threshold
+        if r["ev"] > 0:
+            light = "🟢" if high else "⚪"
+            status = "Alta prob. con valor" if high else "Valor con prob. baja"
+        else:
+            light = "🟡" if high else "🔴"
+            status = "Alta prob. sin valor" if high else "Sin valor"
         entry_key = f"{match_id}_{r['market']}_{r['pick']}"
-        if r["stake"] > 0 and st.button("Registrar", key=f"log_{entry_key}"):
-            log[entry_key] = {
-                "Fecha": date.today().isoformat(),
-                "Local": home_team,
-                "Visita": away_team,
-                "Árbitro": referee,
-                "Mercado": r["market"],
-                "Selección": r["pick"],
-                "Cuota": r["odds"],
-                "Prob. modelo": round(r["prob"], 4),
-                "EV": round(r["ev"], 4),
-                "Stake": round(r["stake"], 2),
-            }
-            st.toast("Registrado en la bitácora")
+        with st.container(border=True):
+            st.markdown(f"**{light} {r['market']}: {r['pick']}** @ {r['odds']:.2f}")
+            st.markdown(
+                f"Modelo **{r['prob']:.1%}** | Implícita {r['implied']:.1%}  \n"
+                f"Edge {r['edge']:+.1%} | EV {r['ev']:+.1%}  \n"
+                f"{status} | Stake sugerido (25% Kelly) **{r['stake']:.2f}**"
+            )
+            if st.checkbox("Añadir a combinada", key=f"parlay_{entry_key}"):
+                parlay.append((r["market"], r["pick"], r["prob"], r["odds"]))
+            if st.button("Registrar", key=f"log_{entry_key}"):
+                merge_log(
+                    pd.DataFrame(
+                        [
+                            {
+                                "ID": f"{date.today().isoformat()}_{entry_key}",
+                                "Fecha": date.today().isoformat(),
+                                "Local": home_team,
+                                "Visita": away_team,
+                                "Árbitro": referee,
+                                "Mercado": r["market"],
+                                "Selección": r["pick"],
+                                "Cuota": r["odds"],
+                                "Prob. modelo": round(r["prob"], 4),
+                                "EV": round(r["ev"], 4),
+                                "Stake": round(r["stake"], 2),
+                                "Resultado": "Pendiente",
+                            }
+                        ]
+                    )
+                )
+                st.toast("Registrado en la bitácora")
+
+    if len(parlay) > 3:
+        st.error("Selecciona máximo 3 mercados.")
+    elif len(parlay) >= 2:
+        probability = joint_probability(parlay, goals_h, goals_a)
+        combined = float(np.prod([leg[3] for leg in parlay]))
+        st.subheader("Combinada")
+        if probability == 0:
+            st.error("Selecciones incompatibles: no pueden ganar a la vez.")
+        else:
+            st.markdown(
+                f"Probabilidad **{probability:.1%}** | Cuota {combined:.2f}  \n"
+                f"EV {probability * combined - 1:+.1%}"
+            )
+            st.caption("Usa la cuota real de la combinada en Novibet; puede diferir del producto.")
+            if negative_correlation(parlay, goals_h, goals_a):
+                st.warning("Posible correlación negativa")
+    elif len(parlay) == 1:
+        st.caption("Marca 2 o 3 mercados para validar la combinada.")
 
 with tab_log:
-    if log:
-        log_df = pd.DataFrame(list(log.values()))
-        st.dataframe(log_df, hide_index=True)
+    uploaded = st.file_uploader("Cargar Respaldo (.csv)", type="csv")
+    if uploaded and st.session_state.get("uploaded_id") != uploaded.file_id:
+        st.session_state["uploaded_id"] = uploaded.file_id
+        import_backup(uploaded)
+
+    log = st.session_state["log_df"]
+    if log.empty:
+        st.info("Registra un pick desde el Ranking o carga un respaldo.")
+    else:
+        editor_key = f"editor_{st.session_state['log_version']}"
+        st.data_editor(
+            log,
+            key=editor_key,
+            hide_index=True,
+            column_order=["Resultado", "Selección", "Cuota", "Stake", "Local", "Visita",
+                          "Mercado", "Fecha", "Árbitro", "Prob. modelo", "EV"],
+            disabled=[c for c in LOG_COLUMNS if c not in ("Resultado", "Cuota", "Stake")],
+            column_config={
+                "Resultado": st.column_config.SelectboxColumn(options=RESULTS, required=True),
+                "Cuota": st.column_config.NumberColumn(min_value=1.01, format="%.2f", required=True),
+                "Stake": st.column_config.NumberColumn(min_value=0.0, format="%.2f", required=True),
+            },
+            on_change=apply_edits,
+            args=(editor_key,),
+        )
+
+        won = log["Resultado"] == "Ganada"
+        lost = log["Resultado"] == "Perdida"
+        staked = log.loc[won | lost, "Stake"].sum()
+        profit = (log.loc[won, "Stake"] * (log.loc[won, "Cuota"] - 1)).sum()
+        profit -= log.loc[lost, "Stake"].sum()
+        settled = int(won.sum() + lost.sum())
+        st.metric("ROI total", f"{profit / staked:+.1%}" if staked else "Sin datos")
+        st.metric("Acierto", f"{won.sum() / settled:.1%}" if settled else "Sin datos")
+        st.metric("Ganancia neta", f"{profit:+.2f}")
+
         st.download_button(
-            "Descargar CSV",
-            log_df.to_csv(index=False).encode("utf-8-sig"),
+            "Descargar Respaldo (.csv)",
+            log.to_csv(index=False).encode("utf-8-sig"),
             file_name=f"bitacora_{date.today().isoformat()}.csv",
             mime="text/csv",
         )
-    else:
-        st.info("Registra una selección con EV > 0 desde el Ranking.")
 
 st.caption(
     f"Muestra: {len(home_games)} partidos (local) y {len(away_games)} (visita). "
