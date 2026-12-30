@@ -529,34 +529,37 @@ def net_profit(log: pd.DataFrame) -> np.ndarray:
     ).round(2)
 
 
-def parse_log(raw: bytes) -> pd.DataFrame:
-    text = raw.decode("utf-8-sig")
-    if len(text.strip().splitlines()) < 2:
-        return empty_log()
-    df = pd.read_csv(io.StringIO(text), dtype={"ID": str})
-    if "Ganancia_Neta" not in df.columns:
-        df["Ganancia_Neta"] = 0.0
-    df = df[LOG_COLUMNS].copy()
+def normalize_log(df: pd.DataFrame) -> pd.DataFrame:
+    df = df.reindex(columns=LOG_COLUMNS)
     for column in LOG_COLUMNS:
         if column in NUMERIC_COLUMNS:
-            df[column] = pd.to_numeric(df[column])
+            df[column] = pd.to_numeric(df[column], errors="coerce").fillna(0.0)
         else:
             df[column] = df[column].fillna("").astype(str)
     df["Ganancia_Neta"] = net_profit(df)
     return df
 
 
+def parse_log(raw: bytes) -> pd.DataFrame:
+    text = raw.decode("utf-8-sig")
+    if len(text.strip().splitlines()) < 2:
+        return empty_log()
+    df = pd.read_csv(io.StringIO(text), dtype={"ID": str})
+    df.columns = df.columns.str.strip()
+    if "ID" not in df.columns:
+        raise KeyError("ID")
+    return normalize_log(df)
+
+
 def combine_logs(base: pd.DataFrame, new: pd.DataFrame) -> pd.DataFrame:
-    frames = [frame for frame in (base, new) if not frame.empty]
+    frames = [normalize_log(f) for f in (base, new) if not f.empty]
     if not frames:
         return empty_log()
     merged = pd.concat(frames, ignore_index=True)
     # Cada boleto conserva su posición original aunque se actualice.
     order = merged["ID"].drop_duplicates()
     latest = merged.drop_duplicates("ID", keep="last").set_index("ID")
-    merged = latest.loc[order].reset_index()[LOG_COLUMNS]
-    merged["Ganancia_Neta"] = net_profit(merged)
-    return merged
+    return latest.loc[order].reset_index().reindex(columns=LOG_COLUMNS)
 
 
 def github_request(method: str, **kwargs) -> requests.Response:
@@ -680,6 +683,7 @@ def register(entry_id: str, home: str, away: str, referee: str, r: dict):
         "EV": round(r["ev"], 4),
         "Stake": round(r["stake"], 2),
         "Resultado": "Pendiente",
+        "Ganancia_Neta": 0.0,
     }
     merge_log(pd.DataFrame([row]))
     sync_pending()
