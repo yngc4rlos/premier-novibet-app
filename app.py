@@ -1,5 +1,7 @@
 import base64
 import io
+import re
+import time
 from datetime import date, datetime, timedelta, timezone
 from zoneinfo import ZoneInfo
 
@@ -7,7 +9,7 @@ import numpy as np
 import pandas as pd
 import requests
 import streamlit as st
-from scipy.stats import nbinom, poisson
+from scipy.stats import nbinom, norm, poisson
 
 BASE_URL = "https://www.football-data.co.uk"
 FPL_URL = "https://fantasy.premierleague.com/api/bootstrap-static/"
@@ -57,6 +59,34 @@ FPL_TEAMS = {
     "Newcastle United": "Newcastle",
     "Nottingham Forest": "Nott'm Forest",
     "Tottenham Hotspur": "Tottenham",
+}
+
+SOCCER = "⚽ Premier League"
+NBA = "🏀 NBA"
+BREF_URL = "https://www.basketball-reference.com/leagues"
+NBA_SEASON = 2027
+EASTERN_TZ = ZoneInfo("America/New_York")
+NBA_MATCHES = 10
+NBA_MIN_GAMES = 3
+NBA_MIN_STD_MARGIN = 10.0
+NBA_MIN_STD_TOTAL = 15.0
+NBA_SPREADS = [-5.5, -2.5, 2.5, 5.5]
+NBA_TOTAL_OFFSETS = [-6, 0, 6]
+NBA_PLAYER_MIN_GAMES = 3
+NBA_PLAYER_MIN_MINUTES = 10
+# mercado: (columna, desviación = factor * raíz(promedio), separación entre líneas)
+NBA_PROPS = {"Puntos": ("PTS", 1.6, 4), "Rebotes": ("TRB", 1.15, 2), "Asistencias": ("AST", 1.1, 2)}
+NBA_CODES = {
+    "Atlanta Hawks": "ATL", "Boston Celtics": "BOS", "Brooklyn Nets": "BRK",
+    "Charlotte Hornets": "CHO", "Chicago Bulls": "CHI", "Cleveland Cavaliers": "CLE",
+    "Dallas Mavericks": "DAL", "Denver Nuggets": "DEN", "Detroit Pistons": "DET",
+    "Golden State Warriors": "GSW", "Houston Rockets": "HOU", "Indiana Pacers": "IND",
+    "Los Angeles Clippers": "LAC", "Los Angeles Lakers": "LAL", "Memphis Grizzlies": "MEM",
+    "Miami Heat": "MIA", "Milwaukee Bucks": "MIL", "Minnesota Timberwolves": "MIN",
+    "New Orleans Pelicans": "NOP", "New York Knicks": "NYK", "Oklahoma City Thunder": "OKC",
+    "Orlando Magic": "ORL", "Philadelphia 76ers": "PHI", "Phoenix Suns": "PHO",
+    "Portland Trail Blazers": "POR", "Sacramento Kings": "SAC", "San Antonio Spurs": "SAS",
+    "Toronto Raptors": "TOR", "Utah Jazz": "UTA", "Washington Wizards": "WAS",
 }
 
 st.set_page_config(page_title="Cuota Mínima PL", page_icon="⚽", layout="centered")
@@ -531,6 +561,282 @@ def import_backup(file):
     merge_log(backup)
 
 
+def bref_page(path: str) -> str:
+    response = requests.get(
+        f"{BREF_URL}/{path}",
+        headers={"User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64)"},
+        timeout=30,
+    )
+    response.raise_for_status()
+    return response.content.decode("utf-8", errors="replace")
+
+
+def nba_tipoff(day: pd.Timestamp, start) -> datetime:
+    try:
+        hour = datetime.strptime(str(start).strip().upper() + "M", "%I:%M%p").time()
+    except ValueError:
+        hour = datetime.strptime("23:59", "%H:%M").time()
+    return datetime.combine(day.date(), hour, tzinfo=EASTERN_TZ)
+
+
+@st.cache_data(ttl=43200, show_spinner="Cargando calendario NBA...")
+def load_nba_games() -> pd.DataFrame:
+    first = f"NBA_{NBA_SEASON}_games.html"
+    index = bref_page(first)
+    months = list(dict.fromkeys(re.findall(rf"NBA_{NBA_SEASON}_games-[a-z0-9-]+\.html", index)))
+    pages = [] if months else [index]
+    for month in months:
+        time.sleep(1)
+        pages.append(bref_page(month))
+    frames = [pd.read_html(io.StringIO(page), attrs={"id": "schedule"})[0] for page in pages]
+    raw = pd.concat(frames, ignore_index=True)
+    df = pd.DataFrame(
+        {
+            "Date": pd.to_datetime(raw["Date"], format="%a, %b %d, %Y", errors="coerce"),
+            "Start": raw.get("Start (ET)"),
+            "HomeTeam": raw["Home/Neutral"],
+            "AwayTeam": raw["Visitor/Neutral"],
+            "HomeScore": pd.to_numeric(raw["PTS.1"], errors="coerce"),
+            "AwayScore": pd.to_numeric(raw["PTS"], errors="coerce"),
+        }
+    )
+    return df.dropna(subset=["Date", "HomeTeam", "AwayTeam"]).sort_values("Date")
+
+
+@st.cache_data(ttl=43200, show_spinner="Cargando jugadores NBA...")
+def load_nba_players() -> pd.DataFrame:
+    page = bref_page(f"NBA_{NBA_SEASON}_per_game.html")
+    df = pd.read_html(io.StringIO(page), attrs={"id": "per_game_stats"})[0]
+    df = df.rename(columns={"Tm": "Team"})
+    for column in ("G", "MP", "PTS", "TRB", "AST"):
+        df[column] = pd.to_numeric(df[column], errors="coerce")
+    df = df.dropna(subset=["Player", "Team", "G", "PTS"])
+    df = df[df["Team"].isin(NBA_CODES.values())]
+    # Jugadores traspasados: se conserva el último equipo listado.
+    return df.drop_duplicates("Player", keep="last")
+
+
+def nba_stats(games: pd.DataFrame, home: str, away: str):
+    played = games.dropna(subset=["HomeScore", "AwayScore"])
+    h = played[played["HomeTeam"] == home].tail(NBA_MATCHES)
+    a = played[played["AwayTeam"] == away].tail(NBA_MATCHES)
+    if min(len(h), len(a)) < NBA_MIN_GAMES:
+        return None
+    exp_home = (h["HomeScore"].mean() + a["HomeScore"].mean()) / 2
+    exp_away = (a["AwayScore"].mean() + h["AwayScore"].mean()) / 2
+    margins = [h["HomeScore"] - h["AwayScore"], a["HomeScore"] - a["AwayScore"]]
+    sums = [h["HomeScore"] + h["AwayScore"], a["HomeScore"] + a["AwayScore"]]
+    std_margin = np.sqrt(np.mean([s.var() for s in margins]))
+    std_total = np.sqrt(np.mean([s.var() for s in sums]))
+    return {
+        "margin": (exp_home - exp_away, max(float(std_margin), NBA_MIN_STD_MARGIN)),
+        "total": (exp_home + exp_away, max(float(std_total), NBA_MIN_STD_TOTAL)),
+        "points": (exp_home, exp_away),
+        "games": (len(h), len(a)),
+    }
+
+
+def interval_probability(distribution: tuple, low: float, high: float) -> float:
+    mean, std = distribution
+    return float(max(norm.cdf(high, mean, std) - norm.cdf(low, mean, std), 0.0))
+
+
+def nba_pick(match: dict, market: str, pick: str, curve: tuple, bounds: tuple,
+             kind: str = "team", **extra) -> dict:
+    prob = max(interval_probability(curve, *bounds[-2:]), 0.001)
+    result = make_pick(match, market, pick, prob, kind)
+    result.update(key=f"NBA_{result['key']}", sport="nba", bounds=bounds, **extra)
+    return result
+
+
+def nba_team_picks(match: dict, stats: dict) -> list:
+    home, away = match["home"], match["away"]
+    match = {**match, "stats": stats}
+    options = [
+        ("Moneyline", f"Gana {home}", ("margin", 0, np.inf)),
+        ("Moneyline", f"Gana {away}", ("margin", -np.inf, 0)),
+    ]
+    for line in NBA_SPREADS:
+        options += [
+            ("Hándicap", f"{home} {line:+.1f}", ("margin", -line, np.inf)),
+            ("Hándicap", f"{away} {-line:+.1f}", ("margin", -np.inf, -line)),
+        ]
+    base = np.floor(stats["total"][0]) + 0.5
+    for offset in NBA_TOTAL_OFFSETS:
+        line = float(base + offset)
+        options += [
+            ("Total Puntos", f"Más de {line}", ("total", line, np.inf)),
+            ("Total Puntos", f"Menos de {line}", ("total", -np.inf, line)),
+        ]
+    return by_probability(
+        [nba_pick(match, m, p, stats[b[0]], b) for m, p, b in options]
+    )
+
+
+def nba_player_picks(match: dict, player: pd.Series, factor: float) -> list:
+    picks = []
+    for market, (column, spread, step) in NBA_PROPS.items():
+        mean = float(player[column]) * (factor if column == "PTS" else 1.0)
+        if not mean > 0:
+            continue
+        distribution = (mean, max(spread * float(np.sqrt(mean)), 1.0))
+        base = np.floor(mean) + 0.5
+        for offset in (-step, 0, step):
+            line = float(base + offset)
+            if line <= 0:
+                continue
+            for side, bounds in (("Más", (line, np.inf)), ("Menos", (-np.inf, line))):
+                name = f"{player['Player']} {side} de {line}"
+                picks.append(
+                    nba_pick(
+                        match, market, name, distribution, bounds, kind="player",
+                        player=player["Player"], distribution=distribution,
+                    )
+                )
+    return by_probability([p for p in picks if MIN_PROB <= p["prob_model"] <= MAX_PROB])
+
+
+def nba_joint(legs: list) -> float:
+    groups = {}
+    for leg in legs:
+        if leg["kind"] == "team":
+            variable, low, high = leg["bounds"]
+            key, distribution = variable, leg["stats"][variable]
+        else:
+            low, high = leg["bounds"]
+            key, distribution = (leg["player"], leg["market"]), leg["distribution"]
+        current = groups.get(key, (distribution, -np.inf, np.inf))
+        groups[key] = (distribution, max(current[1], low), min(current[2], high))
+    probability = 1.0
+    for distribution, low, high in groups.values():
+        probability *= interval_probability(distribution, low, high) if high > low else 0.0
+    return probability
+
+
+def save_single(pick: dict, odds: float, bankroll: float):
+    r = evaluate(pick["market"], pick["pick"], pick["prob_model"], odds, bankroll)
+    if pick.get("sport") == "nba":
+        r["market"] = f"NBA {r['market']}"
+    register(pick["key"], pick["home"], pick["away"], pick["referee"], r)
+
+
+def nba_card(pick: dict, prefix: str, threshold: float, bankroll: float):
+    pick_card(pick, prefix, threshold)
+    if pick["key"] not in st.session_state["slip"]:
+        return
+    with st.container(border=True):
+        st.caption("Añadido al Parlay. Toca la tarjeta otra vez para quitarlo.")
+        odds = st.number_input(
+            "Cuota Novibet",
+            min_value=1.01,
+            value=None,
+            step=0.05,
+            format="%.2f",
+            key=f"quick_{prefix}_{pick['key']}",
+        )
+        if odds is None:
+            return
+        r = evaluate(pick["market"], pick["pick"], pick["prob_model"], odds, bankroll)
+        st.markdown(f"EV **{r['ev']:+.1%}** | Stake 25% Kelly **{r['stake']:.2f}**")
+        if st.button(
+            "💾 Guardar en Bitácora",
+            key=f"save_{prefix}_{pick['key']}",
+            use_container_width=True,
+        ):
+            save_single(pick, odds, bankroll)
+
+
+def next_tipoff(games: pd.DataFrame, home: str, away: str):
+    now = datetime.now(timezone.utc)
+    pending = games[
+        (games["HomeTeam"] == home) & (games["AwayTeam"] == away) & games["HomeScore"].isna()
+    ]
+    for _, row in pending.iterrows():
+        kickoff = nba_tipoff(row["Date"], row["Start"])
+        if kickoff > now:
+            return kickoff
+    return None
+
+
+def render_nba_team(games: pd.DataFrame, bankroll: float, threshold: float):
+    teams = sorted(set(games["HomeTeam"]) | set(games["AwayTeam"]))
+    teams = [t for t in teams if t in NBA_CODES]
+    home = st.selectbox("Equipo Local", teams, key="nba_home")
+    away = st.selectbox("Equipo Visita", [t for t in teams if t != home], key="nba_away")
+    stats = nba_stats(games, home, away)
+    kickoff = next_tipoff(games, home, away)
+    match = {
+        "home": home,
+        "away": away,
+        "match": f"{home} vs {away}",
+        "referee": "",
+        "kickoff": kickoff,
+    }
+    if kickoff:
+        st.caption(f"📅 {local_kickoff(kickoff)} (México)")
+    if stats is None:
+        st.info(f"Se necesitan al menos {NBA_MIN_GAMES} juegos de local y visita.")
+        return match, None
+
+    st.markdown(
+        f"Esperado: **{stats['points'][0]:.1f} - {stats['points'][1]:.1f}** | "
+        f"Margen {stats['margin'][0]:+.1f} (σ {stats['margin'][1]:.1f}) | "
+        f"Total {stats['total'][0]:.1f} (σ {stats['total'][1]:.1f})"
+    )
+    picks = nba_team_picks(match, stats)
+    refresh_slip(picks)
+    st.subheader("Cuota Mínima Rentable")
+    for pick in picks:
+        nba_card(pick, "nbateam", threshold, bankroll)
+    st.caption(f"Muestra: {stats['games'][0]} juegos (local) y {stats['games'][1]} (visita).")
+    return match, stats
+
+
+def render_nba_players(games, match: dict, stats, bankroll: float, threshold: float):
+    st.subheader(match["match"])
+    try:
+        players = load_nba_players()
+    except (requests.RequestException, ImportError, KeyError, ValueError) as error:
+        st.warning(f"No se pudieron cargar los jugadores NBA: {error}")
+        return
+    codes = [NBA_CODES[match["home"]], NBA_CODES[match["away"]]]
+    squad = players[
+        players["Team"].isin(codes)
+        & (players["G"] >= NBA_PLAYER_MIN_GAMES)
+        & (players["MP"] >= NBA_PLAYER_MIN_MINUTES)
+    ].sort_values("PTS", ascending=False)
+    if squad.empty:
+        st.info("Sin datos de jugadores para este partido.")
+        return
+    labels = {f"{row['Player']} ({row['Team']})": row for _, row in squad.iterrows()}
+    player = labels[st.selectbox("Jugador", list(labels), key="nba_player")]
+
+    factor = 1.0
+    if stats:
+        side = 0 if player["Team"] == codes[0] else 1
+        name = match["home"] if side == 0 else match["away"]
+        scored = pd.concat(
+            [
+                games.loc[games["HomeTeam"] == name, "HomeScore"],
+                games.loc[games["AwayTeam"] == name, "AwayScore"],
+            ]
+        ).mean()
+        if scored > 0:
+            factor = float(np.clip(stats["points"][side] / scored, 0.9, 1.1))
+
+    st.caption(
+        f"Promedios: {player['PTS']:.1f} pts · {player['TRB']:.1f} reb · "
+        f"{player['AST']:.1f} ast en {player['G']:.0f} juegos. Desviación estimada a partir "
+        "del promedio. Confirma que juegue."
+    )
+    picks = nba_player_picks(match, player, factor)
+    refresh_slip(picks)
+    market = st.radio("Mercado", ["Todos", *NBA_PROPS], horizontal=True, key="nba_prop")
+    for pick in picks:
+        if market in ("Todos", pick["market"]):
+            nba_card(pick, "nbaplayer", threshold, bankroll)
+
+
 def toggle_pick(pick: dict):
     slip = st.session_state["slip"]
     if slip.pop(pick["key"], None) is None:
@@ -695,7 +1001,7 @@ def parlay_builder(bankroll: float):
         st.subheader("🎟️ Armador de Parlay")
         picks = by_probability(list(slip.values()))
         if not picks:
-            st.caption("Toca picks en Equipo, Jugadores o Escáner.")
+            st.caption("Toca picks para armar el parlay.")
             return
 
         for p in picks:
@@ -707,6 +1013,16 @@ def parlay_builder(bankroll: float):
 
         probability, correlated, assumed = 1.0, [], []
         for name, group in matches.items():
+            if group[0].get("sport") == "nba":
+                joint = nba_joint(group)
+                probability *= joint
+                separate = float(np.prod([p["prob_model"] for p in group]))
+                if len(group) > 1:
+                    if joint < 0.97 * separate:
+                        correlated.append(name)
+                    if any(p["kind"] == "player" for p in group):
+                        assumed.append(name)
+                continue
             team = [p for p in group if p["kind"] == "team"]
             players = [p for p in group if p["kind"] == "player"]
             if team:
@@ -753,13 +1069,13 @@ def parlay_builder(bankroll: float):
 
         if st.button("💾 Guardar en Bitácora", type="primary", use_container_width=True):
             if len(picks) == 1:
-                p = picks[0]
-                r["market"], r["pick"] = p["market"], p["pick"]
-                register(p["key"], p["home"], p["away"], p["referee"], r)
+                save_single(picks[0], odds, bankroll)
             else:
                 r["pick"] = " + ".join(
                     f"{p['match']}: {p['market']} {p['pick']}" for p in picks
                 )
+                if all(p.get("sport") == "nba" for p in picks):
+                    r["market"] = "Parlay NBA"
                 register(f"parlay_{ids}", " + ".join(matches), "", "", r)
 
 
@@ -824,34 +1140,46 @@ st.session_state.setdefault("dirty", set())
 st.session_state.setdefault("removed", set())
 st.session_state.setdefault("slip", {})
 
-st.title("⚽ Cazador de Cuota Mínima")
+sport = st.radio("Deporte", [SOCCER, NBA], horizontal=True)
+st.title("🏀 Cazador de Cuota Mínima" if sport == NBA else "⚽ Cazador de Cuota Mínima")
 load_bitacora()
 
 try:
-    data = load_data(season_code(date.today()))
-except (requests.RequestException, pd.errors.ParserError, KeyError, ValueError) as error:
+    if sport == NBA:
+        data = load_nba_games()
+    else:
+        data = load_data(season_code(date.today()))
+except (requests.RequestException, pd.errors.ParserError, ImportError, KeyError, ValueError) as error:
     st.error(f"No se pudieron cargar los resultados: {error}")
-    st.stop()
+    data = None
 
-if data.empty:
+if data is not None and data.empty:
     st.warning("La temporada actual aún no tiene partidos.")
-    st.stop()
+    data = None
 
 bankroll = st.number_input("Bankroll", min_value=0.0, value=1000.0, step=100.0)
 threshold = st.slider("Prob. alta (%)", 50, 80, 60) / 100
 
-tab_team, tab_players, tab_scan, tab_parlay, tab_log = st.tabs(
-    ["⚽ Equipo", "🏃 Jugadores PL", "🔎 Escáner", "🎟️ Parlay", "📒 Bitácora"]
-)
-
-with tab_team:
-    match, model = render_match(data, threshold)
-
-with tab_players:
-    render_players(data, match, model, threshold)
-
-with tab_scan:
-    render_scanner(data, threshold)
+if sport == NBA:
+    tab_team, tab_players, tab_parlay, tab_log = st.tabs(
+        ["🏀 Equipo NBA", "🏃 Jugadores NBA", "🎟️ Parlay", "📒 Bitácora"]
+    )
+    if data is not None:
+        with tab_team:
+            match, stats = render_nba_team(data, bankroll, threshold)
+        with tab_players:
+            render_nba_players(data, match, stats, bankroll, threshold)
+else:
+    tab_team, tab_players, tab_scan, tab_parlay, tab_log = st.tabs(
+        ["⚽ Equipo", "🏃 Jugadores PL", "🔎 Escáner", "🎟️ Parlay", "📒 Bitácora"]
+    )
+    if data is not None:
+        with tab_team:
+            match, model = render_match(data, threshold)
+        with tab_players:
+            render_players(data, match, model, threshold)
+        with tab_scan:
+            render_scanner(data, threshold)
 
 with tab_parlay:
     parlay_builder(bankroll)
