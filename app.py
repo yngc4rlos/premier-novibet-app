@@ -7,12 +7,21 @@ import numpy as np
 import pandas as pd
 import requests
 import streamlit as st
-from scipy.stats import nbinom, poisson
+from scipy.stats import nbinom, norm, poisson
 
 BASE_URL = "https://www.football-data.co.uk"
 ODDS_URL = "https://api.the-odds-api.com/v4/sports/soccer_epl/odds"
+NBA_ODDS_URL = "https://api.the-odds-api.com/v4/sports/basketball_nba/odds/"
+NBA_RESULTS_URL = "https://fixturedownload.com/feed/json/nba-{year}"
 GITHUB_URL = "https://api.github.com/repos/{repo}/contents/bitacora.csv"
 MEXICO_TZ = ZoneInfo("America/Monterrey")
+SOCCER = "⚽ Premier League"
+NBA = "🏀 NBA"
+NBA_REGIONS = "us,eu"
+NBA_MATCHES = 10
+NBA_MIN_GAMES = 3
+NBA_MIN_STD_MARGIN = 10.0
+NBA_MIN_STD_TOTAL = 15.0
 SCAN_WINDOWS = {
     "Esta semana (Próximos 3 días)": timedelta(days=3),
     "Próximas 24 horas (Hoy / Mañana)": timedelta(hours=24),
@@ -51,8 +60,9 @@ API_TEAMS = {
     "West Ham United": "West Ham",
     "Wolverhampton Wanderers": "Wolves",
 }
+NBA_TEAMS = {"Los Angeles Clippers": "LA Clippers"}
 
-st.set_page_config(page_title="PL Value Novibet", page_icon="⚽", layout="centered")
+st.set_page_config(page_title="Value Novibet", page_icon="⚽", layout="centered")
 st.markdown(
     "<style>.stButton button,.stDownloadButton button{width:100%;min-height:3rem}</style>",
     unsafe_allow_html=True,
@@ -88,6 +98,18 @@ def load_data(season: str) -> pd.DataFrame:
     return df.sort_values("Date")
 
 
+@st.cache_data(ttl=43200, show_spinner="Cargando resultados NBA...")
+def load_nba_data(year: int) -> pd.DataFrame:
+    response = requests.get(
+        NBA_RESULTS_URL.format(year=year), headers={"User-Agent": "Mozilla/5.0"}, timeout=30
+    )
+    response.raise_for_status()
+    df = pd.DataFrame(response.json())
+    df = df.dropna(subset=["HomeTeamScore", "AwayTeamScore"]).copy()
+    df["Date"] = pd.to_datetime(df["DateUtc"], utc=True)
+    return df.sort_values("Date")
+
+
 @st.cache_data(ttl=3600, show_spinner="Buscando árbitro...")
 def load_fixtures() -> pd.DataFrame:
     df = fetch_csv(f"{BASE_URL}/fixtures.csv")
@@ -96,16 +118,25 @@ def load_fixtures() -> pd.DataFrame:
     return df[["Date", "HomeTeam", "AwayTeam", "Referee"]]
 
 
-@st.cache_data(ttl=21600, show_spinner="Cargando cuotas...")
-def load_odds(api_key: str) -> list:
+def request_odds(url: str, api_key: str, regions: str, markets: str) -> list:
     response = requests.get(
-        ODDS_URL,
+        url,
         headers={"x-api-key": api_key},
-        params={"regions": "eu", "markets": "h2h,totals", "oddsFormat": "decimal"},
+        params={"regions": regions, "markets": markets, "oddsFormat": "decimal"},
         timeout=20,
     )
     response.raise_for_status()
     return response.json()
+
+
+@st.cache_data(ttl=21600, show_spinner="Cargando cuotas...")
+def load_odds(api_key: str) -> list:
+    return request_odds(ODDS_URL, api_key, "eu", "h2h,totals")
+
+
+@st.cache_data(ttl=21600, show_spinner="Cargando cuotas NBA...")
+def load_nba_odds(api_key: str) -> list:
+    return request_odds(NBA_ODDS_URL, api_key, NBA_REGIONS, "h2h,spreads,totals")
 
 
 def designated_referee(home: str, away: str):
@@ -155,9 +186,44 @@ def parse_event(event: dict):
     return double, goals, main_line
 
 
-def upcoming_events():
+def parse_nba_event(event: dict) -> dict:
+    home, away = event["home_team"], event["away_team"]
+    moneyline = {home: [], away: []}
+    spreads, totals = {}, {}
+    for bookmaker in event.get("bookmakers", []):
+        for market in bookmaker.get("markets", []):
+            for outcome in market.get("outcomes", []):
+                name, price = outcome["name"], outcome["price"]
+                point = outcome.get("point")
+                if market["key"] == "h2h" and name in moneyline:
+                    moneyline[name].append(price)
+                elif point is None or abs(point % 1 - 0.5) > 1e-9:
+                    continue
+                elif market["key"] == "spreads" and name in (home, away):
+                    line = point if name == home else -point
+                    sides = spreads.setdefault(line, ([], []))
+                    sides[0 if name == home else 1].append(price)
+                elif market["key"] == "totals" and name in ("Over", "Under"):
+                    sides = totals.setdefault(point, ([], []))
+                    sides[0 if name == "Over" else 1].append(price)
+
+    def main(lines: dict):
+        valid = {k: v for k, v in lines.items() if v[0] and v[1]}
+        if not valid:
+            return None, None, None
+        line = max(valid, key=lambda k: len(valid[k][0]) + len(valid[k][1]))
+        return line, median_odds(valid[line][0]), median_odds(valid[line][1])
+
+    ml = (None, None)
+    if all(moneyline.values()):
+        ml = (median_odds(moneyline[home]), median_odds(moneyline[away]))
+    return {"moneyline": ml, "spread": main(spreads), "total": main(totals)}
+
+
+def upcoming_events(sport: str = SOCCER):
+    loader, names = (load_nba_odds, NBA_TEAMS) if sport == NBA else (load_odds, API_TEAMS)
     try:
-        events = load_odds(st.secrets["ODDS_API_KEY"])
+        events = loader(st.secrets["ODDS_API_KEY"])
         now = datetime.now(timezone.utc)
         upcoming = []
         for event in events:
@@ -165,8 +231,8 @@ def upcoming_events():
             if kickoff > now:
                 upcoming.append(
                     (
-                        API_TEAMS.get(event["home_team"], event["home_team"]),
-                        API_TEAMS.get(event["away_team"], event["away_team"]),
+                        names.get(event["home_team"], event["home_team"]),
+                        names.get(event["away_team"], event["away_team"]),
                         kickoff,
                         event,
                     )
@@ -189,6 +255,15 @@ def match_odds(home: str, away: str):
     return {}, {}, 2.5, None, notice
 
 
+def nba_match_odds(home: str, away: str):
+    events, error = upcoming_events(NBA)
+    for event_home, event_away, kickoff, event in events:
+        if (event_home, event_away) == (home, away):
+            return parse_nba_event(event), kickoff, None
+    empty = {"moneyline": (None, None), "spread": (None,) * 3, "total": (None,) * 3}
+    return empty, None, error or "Este partido aún no tiene cuotas en la API: ingrésalas a mano."
+
+
 def local_kickoff(kickoff: datetime) -> str:
     return kickoff.astimezone(MEXICO_TZ).strftime("%d/%m %H:%M")
 
@@ -203,6 +278,68 @@ def expected(home: pd.DataFrame, away: pd.DataFrame, df: pd.DataFrame, h: str, a
     lam_h = home[h].mean() * away[h].mean() / max(league_h, 0.01)
     lam_a = away[a].mean() * home[a].mean() / max(league_a, 0.01)
     return max(lam_h, 0.05), max(lam_a, 0.05)
+
+
+def nba_stats(df: pd.DataFrame, home: str, away: str):
+    h = df[df["HomeTeam"] == home].tail(NBA_MATCHES)
+    a = df[df["AwayTeam"] == away].tail(NBA_MATCHES)
+    if min(len(h), len(a)) < NBA_MIN_GAMES:
+        return None
+    exp_home = (h["HomeTeamScore"].mean() + a["HomeTeamScore"].mean()) / 2
+    exp_away = (a["AwayTeamScore"].mean() + h["AwayTeamScore"].mean()) / 2
+    margins = [h["HomeTeamScore"] - h["AwayTeamScore"], a["HomeTeamScore"] - a["AwayTeamScore"]]
+    sums = [h["HomeTeamScore"] + h["AwayTeamScore"], a["HomeTeamScore"] + a["AwayTeamScore"]]
+    std_margin = np.sqrt(np.mean([s.var() for s in margins]))
+    std_total = np.sqrt(np.mean([s.var() for s in sums]))
+    return {
+        "margin": (exp_home - exp_away, max(float(std_margin), NBA_MIN_STD_MARGIN)),
+        "total": (exp_home + exp_away, max(float(std_total), NBA_MIN_STD_TOTAL)),
+        "points": (exp_home, exp_away),
+        "games": (len(h), len(a)),
+    }
+
+
+def interval_probability(stats: dict, variable: str, low: float, high: float) -> float:
+    mean, std = stats[variable]
+    return float(max(norm.cdf(high, mean, std) - norm.cdf(low, mean, std), 0.0))
+
+
+def nba_picks(home: str, away: str, stats: dict, odds: dict) -> list:
+    picks = []
+
+    def add(market, pick, price, bounds):
+        picks.append((market, pick, interval_probability(stats, *bounds), price, bounds))
+
+    home_ml, away_ml = odds["moneyline"]
+    add("Moneyline", f"Gana {home}", home_ml, ("margin", 0, np.inf))
+    add("Moneyline", f"Gana {away}", away_ml, ("margin", -np.inf, 0))
+    line, home_price, away_price = odds["spread"]
+    if line is not None:
+        add("Hándicap", f"{home} {line:+.1f}", home_price, ("margin", -line, np.inf))
+        add("Hándicap", f"{away} {-line:+.1f}", away_price, ("margin", -np.inf, -line))
+    line, over_price, under_price = odds["total"]
+    if line is not None:
+        add("Total Puntos", f"Más de {line}", over_price, ("total", line, np.inf))
+        add("Total Puntos", f"Menos de {line}", under_price, ("total", -np.inf, line))
+    return picks
+
+
+def nba_joint(bounds: list, stats: dict) -> float:
+    probability = 1.0
+    for variable in ("margin", "total"):
+        selected = [b for b in bounds if b[0] == variable]
+        if selected:
+            low = max(b[1] for b in selected)
+            high = min(b[2] for b in selected)
+            if high <= low:
+                return 0.0
+            probability *= interval_probability(stats, variable, low, high)
+    return probability
+
+
+def nba_correlated(bounds: list, stats: dict) -> bool:
+    separate = np.prod([interval_probability(stats, *b) for b in bounds])
+    return bool(nba_joint(bounds, stats) < 0.97 * separate)
 
 
 def over_probability(mu: float, line: float, phi: float = 1.0) -> float:
@@ -275,7 +412,20 @@ def evaluate(market: str, pick: str, prob: float, odds: float, bankroll: float) 
     }
 
 
-def scan(data: pd.DataFrame, bankroll: float, threshold: float, window: timedelta | None):
+def scan_row(sport: str, home: str, away: str, kickoff: datetime, r: dict, **extra) -> dict:
+    return {
+        "sport": sport,
+        "home": home,
+        "away": away,
+        "match": f"{home} vs {away}",
+        "kickoff": kickoff,
+        "key": f"{home}_{away}_{r['market']}_{r['pick']}",
+        **extra,
+        **r,
+    }
+
+
+def scan(data, bankroll: float, threshold: float, window: timedelta | None):
     events, error = upcoming_events()
     limit = datetime.now(timezone.utc) + window if window else None
     teams_home, teams_away = set(data["HomeTeam"]), set(data["AwayTeam"])
@@ -301,16 +451,30 @@ def scan(data: pd.DataFrame, bankroll: float, threshold: float, window: timedelt
             r = evaluate(*pick, bankroll)
             if r["ev"] > 0 and r["prob_model"] >= threshold:
                 rows.append(
-                    {
-                        "home": home,
-                        "away": away,
-                        "match": f"{home} vs {away}",
-                        "kickoff": kickoff,
-                        "lam_h": lam_h,
-                        "lam_a": lam_a,
-                        "key": f"{home}_{away}_{r['market']}_{r['pick']}",
-                        **r,
-                    }
+                    scan_row(SOCCER, home, away, kickoff, r, lam_h=lam_h, lam_a=lam_a)
+                )
+    return sorted(rows, key=lambda x: x["prob_model"], reverse=True), error
+
+
+def scan_nba(data, bankroll: float, threshold: float, window: timedelta | None):
+    events, error = upcoming_events(NBA)
+    limit = datetime.now(timezone.utc) + window if window else None
+    rows = []
+    for home, away, kickoff, event in events:
+        if limit and kickoff > limit:
+            continue
+        stats = nba_stats(data, home, away)
+        if stats is None:
+            continue
+        for market, pick, prob, price, bounds in nba_picks(
+            home, away, stats, parse_nba_event(event)
+        ):
+            if price is None:
+                continue
+            r = evaluate(market, pick, prob, price, bankroll)
+            if r["ev"] > 0 and r["prob_model"] >= threshold:
+                rows.append(
+                    scan_row(NBA, home, away, kickoff, r, stats=stats, bounds=bounds)
                 )
     return sorted(rows, key=lambda x: x["prob_model"], reverse=True), error
 
@@ -485,10 +649,15 @@ def parlay_builder(picks: list, bankroll: float):
 
         probability, correlated = 1.0, []
         for name, group in matches.items():
-            legs = [(p["market"], p["pick"], p["prob_model"], p["odds"]) for p in group]
             if len(group) == 1:
                 probability *= group[0]["prob_model"]
+            elif group[0]["sport"] == NBA:
+                bounds = [p["bounds"] for p in group]
+                probability *= nba_joint(bounds, group[0]["stats"])
+                if nba_correlated(bounds, group[0]["stats"]):
+                    correlated.append(name)
             else:
+                legs = [(p["market"], p["pick"], p["prob_model"], p["odds"]) for p in group]
                 lam_h, lam_a = group[0]["lam_h"], group[0]["lam_a"]
                 probability *= joint_probability(legs, lam_h, lam_a)
                 if negative_correlation(legs, lam_h, lam_a):
@@ -531,15 +700,24 @@ def parlay_builder(picks: list, bankroll: float):
         if st.button(
             "💾 Guardar Parlay en Bitácora", type="primary", use_container_width=True
         ):
+            if picks[0]["sport"] == NBA:
+                r["market"] = "Parlay NBA"
             r["pick"] = " + ".join(f"{p['match']}: {p['market']} {p['pick']}" for p in picks)
             register(f"parlay_{ids}", " + ".join(matches), "", "", r)
 
 
-def render_scanner(data: pd.DataFrame, bankroll: float, threshold: float):
+def reset_scan():
+    st.session_state.pop("scan_results", None)
+    st.session_state.pop("scan_error", None)
+    st.session_state["selected_parlay_idx"] = set()
+
+
+def render_scanner(sport: str, data, bankroll: float, threshold: float):
     window_label = st.selectbox("Ventana de tiempo", list(SCAN_WINDOWS), index=0)
 
     if st.button("🔎 Escanear Jornada", type="primary", use_container_width=True):
-        found, error = scan(data, bankroll, threshold, SCAN_WINDOWS[window_label])
+        scanner = scan_nba if sport == NBA else scan
+        found, error = scanner(data, bankroll, threshold, SCAN_WINDOWS[window_label])
         st.session_state["scan_results"] = found
         st.session_state["scan_error"] = error
         st.session_state["selected_parlay_idx"] = set()
@@ -589,10 +767,13 @@ def render_scanner(data: pd.DataFrame, bankroll: float, threshold: float):
             selected ^= {i}
             st.rerun()
 
-    st.caption(
-        "Goles y Doble Oportunidad con mediana de casas EU, sin ajuste de bajas. "
-        "Verifica la cuota en Novibet."
-    )
+    if sport == NBA:
+        st.caption("Mediana de casas US/EU. Verifica línea y cuota en Novibet.")
+    else:
+        st.caption(
+            "Goles y Doble Oportunidad con mediana de casas EU, sin ajuste de bajas. "
+            "Verifica la cuota en Novibet."
+        )
     parlay_builder(picks, bankroll)
 
 
@@ -623,6 +804,52 @@ def over_under(
         (market, pick, prob, odds_input(col, pick, f"{match}_{market}_{pick}", value))
         for (col, pick, prob), value in zip(picks, values)
     ]
+
+
+def render_ranking(
+    selections: list,
+    match_id: str,
+    home: str,
+    away: str,
+    referee: str,
+    bankroll: float,
+    threshold: float,
+    prefix: str = "",
+) -> list:
+    st.subheader("Ranking")
+    results = sorted(
+        (evaluate(m, p, prob, odds, bankroll) for m, p, prob, odds in selections if odds),
+        key=lambda x: x["prob_model"],
+        reverse=True,
+    )
+    if not results:
+        st.info("Ingresa al menos una cuota para ver el ranking.")
+
+    parlay = []
+    for r in results:
+        high = r["prob_model"] >= threshold
+        if r["ev"] > 0:
+            light = "🟢" if high else "⚪"
+            status = "Alta prob. con valor" if high else "Valor con prob. baja"
+        else:
+            light = "🟡" if high else "🔴"
+            status = "Alta prob. sin valor" if high else "Sin valor"
+        entry_key = f"{match_id}_{r['market']}_{r['pick']}"
+        with st.container(border=True):
+            st.markdown(f"**{light} {r['market']}: {r['pick']}** @ {r['odds']:.2f}")
+            st.markdown(
+                f"Modelo **{r['prob_model']:.1%}** | Implícita {r['implied']:.1%}  \n"
+                f"Edge {r['edge']:+.1%} | EV {r['ev']:+.1%}  \n"
+                f"{status} | Stake sugerido (25% Kelly) **{r['stake']:.2f}**"
+            )
+            if st.checkbox("Añadir a combinada", key=f"parlay_{entry_key}"):
+                parlay.append((r["market"], r["pick"], r["prob_model"], r["odds"]))
+            if st.button(
+                "Guardar en Bitácora", key=f"log_{entry_key}", use_container_width=True
+            ):
+                row = {**r, "market": f"{prefix}{r['market']}"}
+                register(entry_key, home, away, referee, row)
+    return parlay
 
 
 def render_match(data: pd.DataFrame, bankroll: float, threshold: float):
@@ -710,52 +937,102 @@ def render_match(data: pd.DataFrame, bankroll: float, threshold: float):
             "Tarjetas", cards_mu, [1.5, 2.5, 3.5, 4.5, 5.5, 6.5], 3.5, 1.0, match_id
         )
 
-    st.subheader("Ranking")
-    results = sorted(
-        (evaluate(m, p, prob, odds, bankroll) for m, p, prob, odds in selections if odds),
-        key=lambda x: x["prob_model"],
-        reverse=True,
+    parlay = render_ranking(
+        selections, match_id, home_team, away_team, referee, bankroll, threshold
     )
-    if not results:
-        st.info("Ingresa al menos una cuota para ver el ranking.")
-
-    parlay = []
-    for r in results:
-        high = r["prob_model"] >= threshold
-        if r["ev"] > 0:
-            light = "🟢" if high else "⚪"
-            status = "Alta prob. con valor" if high else "Valor con prob. baja"
-        else:
-            light = "🟡" if high else "🔴"
-            status = "Alta prob. sin valor" if high else "Sin valor"
-        entry_key = f"{match_id}_{r['market']}_{r['pick']}"
-        with st.container(border=True):
-            st.markdown(f"**{light} {r['market']}: {r['pick']}** @ {r['odds']:.2f}")
-            st.markdown(
-                f"Modelo **{r['prob_model']:.1%}** | Implícita {r['implied']:.1%}  \n"
-                f"Edge {r['edge']:+.1%} | EV {r['ev']:+.1%}  \n"
-                f"{status} | Stake sugerido (25% Kelly) **{r['stake']:.2f}**"
-            )
-            if st.checkbox("Añadir a combinada", key=f"parlay_{entry_key}"):
-                parlay.append((r["market"], r["pick"], r["prob_model"], r["odds"]))
-            if st.button(
-                "Guardar en Bitácora", key=f"log_{entry_key}", use_container_width=True
-            ):
-                register(entry_key, home_team, away_team, referee, r)
-
     st.caption(
         f"Muestra: {len(home_games)} partidos (local) y {len(away_games)} (visita). "
         "Tarjetas = amarillas + rojas; verifica la regla de conteo en Novibet."
     )
-    return f"{home_team} vs {away_team}", parlay, goals_h, goals_a
+    return (
+        f"{home_team} vs {away_team}",
+        parlay,
+        lambda legs: joint_probability(legs, goals_h, goals_a),
+        lambda legs: negative_correlation(legs, goals_h, goals_a),
+    )
 
 
-def render_combined(match: str, parlay: list, lam_h: float, lam_a: float):
+def line_input(label: str, key: str, value: float | None):
+    line = st.number_input(label, value=value, step=1.0, format="%.1f", key=f"{key}_{value}")
+    if line is not None and abs(line % 1 - 0.5) > 1e-9:
+        st.warning("Usa una línea terminada en .5")
+        return None
+    return line
+
+
+def render_nba_match(data: pd.DataFrame, bankroll: float, threshold: float):
+    teams = sorted(set(data["HomeTeam"]) | set(data["AwayTeam"]))
+    home = st.selectbox("Equipo Local", teams, key="nba_home")
+    away = st.selectbox("Equipo Visita", [t for t in teams if t != home], key="nba_away")
+    match_id = f"{home}_{away}"
+    empty = (f"{home} vs {away}", [], lambda legs: 0.0, lambda legs: False)
+
+    stats = nba_stats(data, home, away)
+    if stats is None:
+        st.info(f"Se necesitan al menos {NBA_MIN_GAMES} juegos de local y visita.")
+        return empty
+
+    api, kickoff, notice = nba_match_odds(home, away)
+    if kickoff:
+        st.caption(f"📅 {local_kickoff(kickoff)} (México)")
+    st.caption(notice or "Mediana de casas US/EU. Ajusta a la línea y cuota de Novibet.")
+    st.markdown(
+        f"Esperado: **{stats['points'][0]:.1f} - {stats['points'][1]:.1f}** | "
+        f"Margen {stats['margin'][0]:+.1f} | Total {stats['total'][0]:.1f}"
+    )
+
+    with st.expander("🏆 Moneyline", expanded=True):
+        moneyline = tuple(
+            odds_input(st, f"Gana {team}", f"nba_ml_{match_id}_{team}", price)
+            for team, price in zip((home, away), api["moneyline"])
+        )
+
+    with st.expander("📏 Hándicap"):
+        api_line, home_price, away_price = api["spread"]
+        line = line_input(f"Línea de {home}", f"nba_spread_{match_id}", api_line)
+        if line != api_line:
+            home_price = away_price = None
+        spread = (
+            line,
+            odds_input(st, f"Cuota {home}", f"nba_sh_{match_id}_{line}", home_price),
+            odds_input(st, f"Cuota {away}", f"nba_sa_{match_id}_{line}", away_price),
+        )
+
+    with st.expander("🔢 Total de Puntos"):
+        api_line, over_price, under_price = api["total"]
+        line = line_input("Línea total", f"nba_total_{match_id}", api_line)
+        if line != api_line:
+            over_price = under_price = None
+        total = (
+            line,
+            odds_input(st, "Cuota Más", f"nba_over_{match_id}_{line}", over_price),
+            odds_input(st, "Cuota Menos", f"nba_under_{match_id}_{line}", under_price),
+        )
+
+    picks = nba_picks(
+        home, away, stats, {"moneyline": moneyline, "spread": spread, "total": total}
+    )
+    bounds = {pick: b for _, pick, _, _, b in picks}
+    parlay = render_ranking(
+        [p[:4] for p in picks], match_id, home, away, "", bankroll, threshold, "NBA "
+    )
+    st.caption(
+        f"Muestra: {stats['games'][0]} juegos (local) y {stats['games'][1]} (visita)."
+    )
+    return (
+        f"{home} vs {away}",
+        parlay,
+        lambda legs: nba_joint([bounds[leg[1]] for leg in legs], stats),
+        lambda legs: nba_correlated([bounds[leg[1]] for leg in legs], stats),
+    )
+
+
+def render_combined(match: str, parlay: list, joint, correlated):
     st.subheader(match)
     if not 2 <= len(parlay) <= 3:
         st.info("Marca 2 o 3 mercados en el Ranking de la pestaña Partido.")
         return
-    probability = joint_probability(parlay, lam_h, lam_a)
+    probability = joint(parlay)
     if probability == 0:
         st.error("Selecciones incompatibles: no pueden ganar a la vez.")
         return
@@ -767,7 +1044,7 @@ def render_combined(match: str, parlay: list, lam_h: float, lam_a: float):
         f"EV {probability * combined - 1:+.1%}"
     )
     st.caption("Usa la cuota real de la combinada en Novibet; puede diferir del producto.")
-    if negative_correlation(parlay, lam_h, lam_a):
+    if correlated(parlay):
         st.warning("Posible correlación negativa")
 
 
@@ -832,18 +1109,27 @@ st.session_state.setdefault("dirty", set())
 st.session_state.setdefault("removed", set())
 st.session_state.setdefault("selected_parlay_idx", set())
 
-st.title("⚽ Premier League Value")
+sport = st.radio("Deporte", [SOCCER, NBA], horizontal=True, on_change=reset_scan)
+st.title("🏀 NBA Value" if sport == NBA else "⚽ Premier League Value")
 load_bitacora()
 
 try:
-    data = load_data(season_code(date.today()))
+    if sport == NBA:
+        today = date.today()
+        data = load_nba_data(today.year if today.month >= 8 else today.year - 1)
+    else:
+        data = load_data(season_code(date.today()))
 except (requests.RequestException, pd.errors.ParserError, KeyError, ValueError) as error:
-    st.error(f"No se pudo cargar el CSV de football-data.co.uk: {error}")
+    st.error(f"No se pudieron cargar los resultados: {error}")
     st.stop()
 
 if data.empty:
     st.warning("La temporada actual aún no tiene partidos.")
     st.stop()
+
+if sport == NBA:
+    latest = data["Date"].max().astimezone(MEXICO_TZ)
+    st.caption(f"Último resultado en los datos: {latest:%d/%m/%Y}")
 
 bankroll = st.number_input("Bankroll", min_value=0.0, value=1000.0, step=100.0)
 threshold = st.slider("Prob. alta (%)", 50, 80, 60) / 100
@@ -853,13 +1139,14 @@ tab_match, tab_scan, tab_combined, tab_log = st.tabs(
 )
 
 with tab_match:
-    match_name, match_parlay, match_lam_h, match_lam_a = render_match(data, bankroll, threshold)
+    renderer = render_nba_match if sport == NBA else render_match
+    match_name, match_parlay, match_joint, match_correlated = renderer(data, bankroll, threshold)
 
 with tab_scan:
-    render_scanner(data, bankroll, threshold)
+    render_scanner(sport, data, bankroll, threshold)
 
 with tab_combined:
-    render_combined(match_name, match_parlay, match_lam_h, match_lam_a)
+    render_combined(match_name, match_parlay, match_joint, match_correlated)
 
 with tab_log:
     render_log()
