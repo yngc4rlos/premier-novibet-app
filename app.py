@@ -44,9 +44,9 @@ ADJUSTMENTS = [NORMAL, NO_ATTACK, NO_DEFENSE]
 RESULTS = ["Pendiente", "Ganada", "Perdida", "Nula", "Eliminar"]
 LOG_COLUMNS = [
     "ID", "Fecha", "Local", "Visita", "Árbitro", "Mercado", "Selección",
-    "Cuota", "Prob. modelo", "EV", "Stake", "Resultado",
+    "Cuota", "Prob. modelo", "EV", "Stake", "Resultado", "Ganancia_Neta",
 ]
-NUMERIC_COLUMNS = ["Cuota", "Prob. modelo", "EV", "Stake"]
+NUMERIC_COLUMNS = ["Cuota", "Prob. modelo", "EV", "Stake", "Ganancia_Neta"]
 REQUIRED = ["Date", "HomeTeam", "AwayTeam", "FTHG", "FTAG", "HC", "AC", "HY", "AY", "HR", "AR"]
 FIXTURE_COLUMNS = ["Date", "Time", "HomeTeam", "AwayTeam", "Referee"]
 FPL_TEAMS = {
@@ -521,16 +521,28 @@ def empty_log() -> pd.DataFrame:
     return pd.DataFrame(columns=LOG_COLUMNS)
 
 
+def net_profit(log: pd.DataFrame) -> np.ndarray:
+    won = log["Resultado"] == "Ganada"
+    lost = log["Resultado"] == "Perdida"
+    return np.select(
+        [won, lost], [log["Stake"] * (log["Cuota"] - 1), -log["Stake"]], 0.0
+    ).round(2)
+
+
 def parse_log(raw: bytes) -> pd.DataFrame:
     text = raw.decode("utf-8-sig")
     if len(text.strip().splitlines()) < 2:
         return empty_log()
-    df = pd.read_csv(io.StringIO(text), dtype={"ID": str})[LOG_COLUMNS].copy()
+    df = pd.read_csv(io.StringIO(text), dtype={"ID": str})
+    if "Ganancia_Neta" not in df.columns:
+        df["Ganancia_Neta"] = 0.0
+    df = df[LOG_COLUMNS].copy()
     for column in LOG_COLUMNS:
         if column in NUMERIC_COLUMNS:
             df[column] = pd.to_numeric(df[column])
         else:
             df[column] = df[column].fillna("").astype(str)
+    df["Ganancia_Neta"] = net_profit(df)
     return df
 
 
@@ -539,7 +551,12 @@ def combine_logs(base: pd.DataFrame, new: pd.DataFrame) -> pd.DataFrame:
     if not frames:
         return empty_log()
     merged = pd.concat(frames, ignore_index=True)
-    return merged.drop_duplicates("ID", keep="last").reset_index(drop=True)
+    # Cada boleto conserva su posición original aunque se actualice.
+    order = merged["ID"].drop_duplicates()
+    latest = merged.drop_duplicates("ID", keep="last").set_index("ID")
+    merged = latest.loc[order].reset_index()[LOG_COLUMNS]
+    merged["Ganancia_Neta"] = net_profit(merged)
+    return merged
 
 
 def github_request(method: str, **kwargs) -> requests.Response:
@@ -624,18 +641,21 @@ def sync_pending():
     save_bitacora_to_github(log[log["ID"].isin(st.session_state["dirty"])])
 
 
-def apply_edits(key: str):
+def set_result(entry_id: str, result: str):
+    log = st.session_state["bitacora"].copy()
+    log.loc[log["ID"] == entry_id, "Resultado"] = result
+    log["Ganancia_Neta"] = net_profit(log)
+    st.session_state["bitacora"] = log
+    st.session_state["dirty"].add(entry_id)
+    sync_pending()
+
+
+def delete_entry(entry_id: str):
     log = st.session_state["bitacora"]
-    for row, changes in st.session_state[key]["edited_rows"].items():
-        index = log.index[int(row)]
-        st.session_state["dirty"].add(log.at[index, "ID"])
-        for column, value in changes.items():
-            log.at[index, column] = value
-    deleted = set(log.loc[log["Resultado"] == "Eliminar", "ID"])
-    st.session_state["removed"] |= deleted
-    st.session_state["dirty"] -= deleted
-    st.session_state["bitacora"] = log[~log["ID"].isin(deleted)].reset_index(drop=True)
-    st.session_state["log_version"] += 1
+    st.session_state["removed"].add(entry_id)
+    st.session_state["dirty"].discard(entry_id)
+    st.session_state["bitacora"] = log[log["ID"] != entry_id].reset_index(drop=True)
+    sync_pending()
 
 
 def merge_log(new: pd.DataFrame):
@@ -2009,58 +2029,142 @@ def parlay_builder(bankroll: float):
                 register(f"parlay_{ids}", " + ".join(matches), "", "", r)
 
 
+LOG_CSS = """
+<style>
+.log-summary{display:grid;grid-template-columns:repeat(3,minmax(0,1fr));gap:.5rem}
+.log-summary div{background:#161b22;border:1px solid #30363d;border-radius:10px;
+  padding:.55rem .25rem;text-align:center}
+.log-summary small{display:block;color:#8b949e;font-size:.72rem}
+.log-summary b{font-size:1.05rem;overflow-wrap:anywhere}
+.ticket{--tone:#e3b341;background:#161b22;border-top:2px dashed #484f58;
+  border-bottom:2px dashed #484f58;border-left:6px solid var(--tone);border-radius:6px;
+  padding:.8rem .85rem;margin-top:.6rem;overflow-wrap:anywhere}
+.ticket.won{--tone:#2dc653}
+.ticket.lost{--tone:#ef476f}
+.ticket.void{--tone:#8b949e}
+.ticket .top{display:flex;justify-content:space-between;gap:.5rem;font-size:.8rem;color:#8b949e}
+.ticket .state{color:var(--tone);font-weight:700}
+.ticket .game{font-weight:700;font-size:1.02rem;margin:.35rem 0 .25rem}
+.ticket .leg{font-size:.9rem;padding:.12rem 0}
+.ticket .data{border-top:1px dashed #30363d;margin-top:.55rem;padding-top:.45rem}
+.ticket .line{display:flex;justify-content:space-between;gap:.5rem;padding:.1rem 0}
+.ticket .line span{color:#8b949e}
+.ticket .net b{color:var(--tone);font-size:1.15rem}
+[class*="st-key-row_log_"] button{padding:.25rem}
+[class*="st-key-row_log_"] button p{font-size:.8rem;white-space:nowrap}
+</style>
+"""
+TICKET_TONES = {"Ganada": "won", "Perdida": "lost", "Nula": "void"}
+
+
+def money(value: float, signed: bool = False) -> str:
+    sign = "-" if value < 0 else "+" if signed else ""
+    # &#36; evita que Markdown interprete dos signos "$" como fórmula.
+    return f"{sign}&#36;{abs(value):,.2f}"
+
+
+def ticket_html(row: pd.Series) -> str:
+    if row["Visita"]:
+        games = [f"{row['Local']} vs {row['Visita']}"]
+    else:
+        games = row["Local"].split(" + ")
+    if row["Visita"]:
+        legs = [f"{row['Mercado']}: {row['Selección']}"]
+    else:
+        legs = row["Selección"].split(" + ")
+    games_html = "".join(f"<div>{html.escape(g)}</div>" for g in games)
+    legs_html = "".join(f'<div class="leg">🎯 {html.escape(leg)}</div>' for leg in legs)
+    data = "".join(
+        f'<div class="line"><span>{label}</span><b>{value}</b></div>'
+        for label, value in (
+            ("Cuota", f"@{row['Cuota']:.2f}"),
+            ("Probabilidad Modelo", f"{row['Prob. modelo']:.0%}"),
+            ("Stake", money(row["Stake"])),
+        )
+    )
+    return (
+        f'<div class="ticket {TICKET_TONES.get(row["Resultado"], "")}">'
+        f'<div class="top"><div>📅 {html.escape(row["Fecha"])}</div>'
+        f'<div class="state">{html.escape(row["Resultado"])}</div></div>'
+        f'<div class="game">{games_html}</div>{legs_html}'
+        f'<div class="data">{data}'
+        f'<div class="line net"><span>Ganancia Neta</span>'
+        f'<b>{money(row["Ganancia_Neta"], signed=True)}</b></div></div></div>'
+    )
+
+
+def log_summary(log: pd.DataFrame) -> str:
+    won = log["Resultado"] == "Ganada"
+    lost = log["Resultado"] == "Perdida"
+    settled = int(won.sum() + lost.sum())
+    staked = log.loc[won | lost, "Stake"].sum()
+    balance = float(net_profit(log).sum())
+    hit_rate = f"{won.sum() / settled:.1%}" if settled else "—"
+    roi = f"{balance / staked:+.1%}" if staked else "—"
+    cells = "".join(
+        f"<div><small>{label}</small><b>{value}</b></div>"
+        for label, value in (
+            ("Balance Neto", money(balance, signed=True)),
+            ("Acierto Real", hit_rate),
+            ("ROI", roi),
+        )
+    )
+    return f'<div class="log-summary">{cells}</div>'
+
+
 def render_log():
-    uploaded = st.file_uploader("Cargar Respaldo (.csv)", type="csv")
-    if uploaded and st.session_state.get("uploaded_id") != uploaded.file_id:
-        st.session_state["uploaded_id"] = uploaded.file_id
-        import_backup(uploaded)
+    st.markdown(LOG_CSS, unsafe_allow_html=True)
+    summary = st.container()
+
+    with st.expander("📂 Respaldo"):
+        uploaded = st.file_uploader("Cargar Respaldo (.csv)", type="csv")
+        if uploaded and st.session_state.get("uploaded_id") != uploaded.file_id:
+            st.session_state["uploaded_id"] = uploaded.file_id
+            import_backup(uploaded)
+        log = st.session_state["bitacora"]
+        if not log.empty:
+            st.download_button(
+                "Descargar Respaldo (.csv)",
+                log.to_csv(index=False).encode("utf-8-sig"),
+                file_name=f"bitacora_{date.today().isoformat()}.csv",
+                mime="text/csv",
+                width="stretch",
+            )
 
     pending = len(st.session_state["dirty"]) + len(st.session_state["removed"])
     if pending:
         st.warning(f"Cambios sin guardar: {pending}")
-    st.button(
-        "💾 Guardar Cambios", type="primary", on_click=sync_pending, width="stretch"
-    )
+        st.button(
+            "💾 Guardar Cambios", type="primary", on_click=sync_pending, width="stretch"
+        )
 
     log = st.session_state["bitacora"]
     if log.empty:
         st.info("La bitácora está vacía.")
         return
 
-    editor_key = f"editor_{st.session_state['log_version']}"
-    st.data_editor(
-        log,
-        key=editor_key,
-        hide_index=True,
-        column_order=["Resultado", "Selección", "Cuota", "Stake", "Local", "Visita",
-                      "Mercado", "Fecha", "Árbitro", "Prob. modelo", "EV"],
-        disabled=[c for c in LOG_COLUMNS if c not in ("Resultado", "Cuota", "Stake")],
-        column_config={
-            "Resultado": st.column_config.SelectboxColumn(options=RESULTS, required=True),
-            "Cuota": st.column_config.NumberColumn(min_value=1.01, format="%.2f", required=True),
-            "Stake": st.column_config.NumberColumn(min_value=0.0, format="%.2f", required=True),
-        },
-        on_change=apply_edits,
-        args=(editor_key,),
-    )
+    with summary:
+        st.markdown(log_summary(log), unsafe_allow_html=True)
 
-    won = log["Resultado"] == "Ganada"
-    lost = log["Resultado"] == "Perdida"
-    staked = log.loc[won | lost, "Stake"].sum()
-    profit = (log.loc[won, "Stake"] * (log.loc[won, "Cuota"] - 1)).sum()
-    profit -= log.loc[lost, "Stake"].sum()
-    settled = int(won.sum() + lost.sum())
-    st.metric("ROI total", f"{profit / staked:+.1%}" if staked else "Sin datos")
-    st.metric("Acierto", f"{won.sum() / settled:.1%}" if settled else "Sin datos")
-    st.metric("Ganancia neta", f"{profit:+.2f}")
-
-    st.download_button(
-        "Descargar Respaldo (.csv)",
-        log.to_csv(index=False).encode("utf-8-sig"),
-        file_name=f"bitacora_{date.today().isoformat()}.csv",
-        mime="text/csv",
-        width="stretch",
-    )
+    # Más reciente primero; dentro del mismo día, el último registrado arriba.
+    ordered = log.iloc[::-1].sort_values("Fecha", ascending=False, kind="stable")
+    for _, row in ordered.iterrows():
+        entry_id = row["ID"]
+        st.markdown(ticket_html(row), unsafe_allow_html=True)
+        with st.container(key=f"row_log_{entry_id}"):
+            won, lost, delete = st.columns(3)
+            won.button(
+                "✅ Ganada", key=f"won_{entry_id}", width="stretch",
+                on_click=set_result, args=(entry_id, "Ganada"),
+            )
+            lost.button(
+                "❌ Perdida", key=f"lost_{entry_id}", width="stretch",
+                on_click=set_result, args=(entry_id, "Perdida"),
+            )
+            delete.button(
+                "🗑️ Borrar", key=f"delete_{entry_id}", width="stretch",
+                on_click=delete_entry, args=(entry_id,),
+            )
 
 
 st.session_state.setdefault("bitacora", empty_log())
