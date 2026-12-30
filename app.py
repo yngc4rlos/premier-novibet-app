@@ -1,4 +1,5 @@
 import base64
+import html
 import io
 import re
 import time
@@ -89,11 +90,55 @@ NBA_CODES = {
     "Toronto Raptors": "TOR", "Utah Jazz": "UTA", "Washington Wizards": "WAS",
 }
 
-st.set_page_config(page_title="Cuota Mínima PL", page_icon="⚽", layout="centered")
-st.markdown(
-    "<style>.stButton button,.stDownloadButton button{width:100%;min-height:3rem}</style>",
-    unsafe_allow_html=True,
-)
+ESPN_URL = "https://site.api.espn.com/apis/site/v2/sports/basketball/nba"
+CATEGORIES = {
+    "Todos": None,
+    "Goles/Puntos": {"Goles", "Ambos Anotan", "Total Puntos"},
+    "Doble Op./Hándicap": {"Doble Oportunidad", "Hándicap", "Moneyline"},
+    "Córners/Tarjetas": {"Córners", "Tarjetas"},
+    "Jugadores": set(),
+}
+CARD_LIMIT = 24
+
+CSS = """
+<style>
+.stApp,[data-testid="stHeader"]{background:#0e1117;color:#e6edf3}
+.stApp h1,.stApp h2,.stApp h3,.stApp p,.stApp label,.stApp summary,
+[data-testid="stMetricValue"]{color:#e6edf3}
+[data-testid="stCaptionContainer"] p{color:#8b949e}
+.block-container{padding:3.5rem .8rem 4rem}
+[class*="st-key-card_"]{background:#161b22;border:1px solid #30363d;border-radius:14px;
+  box-shadow:0 2px 10px rgba(0,0,0,.35);padding:.75rem}
+[data-testid="stExpander"] details{background:#161b22;border:1px solid #30363d;border-radius:14px}
+.stButton button,.stDownloadButton button,[data-testid="stPopover"] button{width:100%;
+  min-height:2.75rem;border-radius:14px;background:#161b22;color:#e6edf3;border:1px solid #30363d}
+.stButton button[kind="primary"],[data-testid="stBaseButton-primary"]{background:#1f6f43;
+  border-color:#3fb950;color:#fff}
+[class*="st-key-match_"] button{min-height:5.2rem;box-shadow:0 2px 10px rgba(0,0,0,.35)}
+[class*="st-key-match_"] button p{font-size:.85rem;line-height:1.35}
+[class*="st-key-row_"] [data-testid="stHorizontalBlock"]{flex-wrap:nowrap;gap:.5rem}
+[class*="st-key-row_"] [data-testid="stColumn"]{min-width:0;flex:1 1 0;width:0}
+[data-testid="stPopoverBody"]{background:#161b22;border:1px solid #30363d;border-radius:14px}
+[data-testid^="stBaseButton-segmented_control"],[data-testid^="stBaseButton-pills"]{
+  background:#161b22;color:#e6edf3;border-color:#30363d;border-radius:999px}
+[data-testid="stBaseButton-segmented_controlActive"],[data-testid="stBaseButton-pillsActive"]{
+  background:#1f6f43;color:#fff;border-color:#3fb950}
+div[data-baseweb="select"]>div,div[data-baseweb="input"],div[data-baseweb="base-input"],
+.stNumberInput input,.stNumberInput button{background:#0e1117;color:#e6edf3}
+.badge{display:inline-block;padding:.18rem .6rem;border-radius:999px;font-weight:700;
+  font-size:.9rem;white-space:nowrap}
+.badge.high{background:#12361f;color:#56d364;border:1px solid #2ea043}
+.badge.mid{background:#3a2d0c;color:#e3b341;border:1px solid #9e6a03}
+.mk{color:#8b949e;font-size:.75rem;text-transform:uppercase;letter-spacing:.04em}
+.pk{font-weight:600;margin:.1rem 0 .45rem}
+.hero{background:linear-gradient(135deg,#161b22,#1c2733);border:1px solid #30363d;
+  border-radius:14px;padding:1rem;text-align:center;font-weight:700;font-size:1.15rem}
+.hero small{display:block;color:#8b949e;font-weight:400;font-size:.8rem}
+</style>
+"""
+
+st.set_page_config(page_title="Cazador de Cuota Mínima", page_icon="⚽", layout="centered")
+st.markdown(CSS, unsafe_allow_html=True)
 
 
 def season_code(today: date) -> str:
@@ -616,6 +661,144 @@ def load_nba_players() -> pd.DataFrame:
     return df.drop_duplicates("Player", keep="last")
 
 
+def espn_team(name: str) -> str:
+    return "Los Angeles Clippers" if name == "LA Clippers" else name
+
+
+@st.cache_data(ttl=10800, show_spinner="Cargando marcador NBA...")
+def load_espn_scoreboard(dates: str) -> list:
+    response = requests.get(
+        f"{ESPN_URL}/scoreboard",
+        params={"dates": dates, "limit": 1000},
+        headers={"User-Agent": "Mozilla/5.0"},
+        timeout=30,
+    )
+    response.raise_for_status()
+    games = []
+    for event in response.json().get("events", []):
+        competition = event["competitions"][0]
+        sides = {c["homeAway"]: c for c in competition["competitors"]}
+        home = espn_team(sides["home"]["team"]["displayName"])
+        away = espn_team(sides["away"]["team"]["displayName"])
+        if home not in NBA_CODES or away not in NBA_CODES:
+            continue
+        status = event["status"]["type"]
+        games.append(
+            {
+                "id": event["id"],
+                "home": home,
+                "away": away,
+                "kickoff": datetime.fromisoformat(event["date"].replace("Z", "+00:00")),
+                "state": status.get("state"),
+                "completed": bool(status.get("completed")),
+                "preseason": event.get("season", {}).get("type") == 1,
+                "home_score": pd.to_numeric(sides["home"].get("score"), errors="coerce"),
+                "away_score": pd.to_numeric(sides["away"].get("score"), errors="coerce"),
+            }
+        )
+    return games
+
+
+@st.cache_data(ttl=43200, show_spinner="Cargando historial NBA (ESPN)...")
+def load_espn_history(today: date) -> pd.DataFrame:
+    rows = []
+    start = date(NBA_SEASON - 1, 10, 1)
+    while start <= today:
+        following = (start.replace(day=28) + timedelta(days=4)).replace(day=1)
+        end = following - timedelta(days=1)
+        for game in load_espn_scoreboard(f"{start:%Y%m%d}-{end:%Y%m%d}"):
+            if game["preseason"]:
+                continue
+            local = game["kickoff"].astimezone(EASTERN_TZ)
+            done = game["completed"]
+            rows.append(
+                {
+                    "Date": pd.Timestamp(local.date()),
+                    "Start": local.strftime("%I:%M%p").lstrip("0")[:-1].lower(),
+                    "HomeTeam": game["home"],
+                    "AwayTeam": game["away"],
+                    "HomeScore": game["home_score"] if done else np.nan,
+                    "AwayScore": game["away_score"] if done else np.nan,
+                    "EventId": game["id"],
+                }
+            )
+        start = following
+    if not rows:
+        raise ValueError("ESPN sin partidos")
+    return pd.DataFrame(rows).drop_duplicates("EventId").sort_values("Date")
+
+
+@st.cache_data(ttl=43200, show_spinner="Cargando datos NBA...")
+def load_nba_history(today: date):
+    try:
+        games = load_nba_games()
+        if games.empty:
+            raise ValueError("Calendario vacío")
+        return games, "Basketball-Reference"
+    except (requests.RequestException, ImportError, KeyError, IndexError, ValueError):
+        return load_espn_history(today), "ESPN"
+
+
+@st.cache_data(ttl=43200, show_spinner=False)
+def load_espn_box(event_id: str) -> list:
+    response = requests.get(
+        f"{ESPN_URL}/summary",
+        params={"event": event_id},
+        headers={"User-Agent": "Mozilla/5.0"},
+        timeout=30,
+    )
+    response.raise_for_status()
+    rows = []
+    for block in response.json().get("boxscore", {}).get("players", []):
+        team = espn_team(block["team"]["displayName"])
+        for table in block.get("statistics", []):
+            labels = table.get("names") or table.get("labels") or []
+            for athlete in table.get("athletes", []):
+                values = dict(zip(labels, athlete.get("stats", [])))
+                minutes = pd.to_numeric(values.get("MIN"), errors="coerce")
+                if not minutes > 0:
+                    continue
+                rows.append(
+                    {
+                        "Player": athlete["athlete"]["displayName"],
+                        "Team": team,
+                        "MP": float(minutes),
+                        "PTS": pd.to_numeric(values.get("PTS"), errors="coerce"),
+                        "TRB": pd.to_numeric(values.get("REB"), errors="coerce"),
+                        "AST": pd.to_numeric(values.get("AST"), errors="coerce"),
+                    }
+                )
+    return rows
+
+
+@st.cache_data(ttl=43200, show_spinner="Cargando jugadores (ESPN)...")
+def load_espn_players(home: str, away: str, today: date) -> pd.DataFrame:
+    history = load_espn_history(today).dropna(subset=["HomeScore", "AwayScore"])
+    frames = []
+    for team in (home, away):
+        played = history[(history["HomeTeam"] == team) | (history["AwayTeam"] == team)]
+        rows = []
+        for event_id in played["EventId"].tail(NBA_MATCHES):
+            rows += [r for r in load_espn_box(event_id) if r["Team"] == team]
+        if rows:
+            stats = pd.DataFrame(rows).groupby("Player", as_index=False).agg(
+                G=("MP", "size"), MP=("MP", "mean"), PTS=("PTS", "mean"),
+                TRB=("TRB", "mean"), AST=("AST", "mean"),
+            )
+            frames.append(stats.assign(Team=NBA_CODES[team]))
+    if not frames:
+        raise ValueError("ESPN sin estadísticas de jugadores")
+    return pd.concat(frames, ignore_index=True)
+
+
+@st.cache_data(ttl=3600, show_spinner=False)
+def bref_players_or_none():
+    try:
+        return load_nba_players()
+    except (requests.RequestException, ImportError, KeyError, IndexError, ValueError):
+        return None
+
+
 def nba_stats(games: pd.DataFrame, home: str, away: str):
     played = games.dropna(subset=["HomeScore", "AwayScore"])
     h = played[played["HomeTeam"] == home].tail(NBA_MATCHES)
@@ -720,32 +903,6 @@ def save_single(pick: dict, odds: float, bankroll: float):
     register(pick["key"], pick["home"], pick["away"], pick["referee"], r)
 
 
-def nba_card(pick: dict, prefix: str, threshold: float, bankroll: float):
-    pick_card(pick, prefix, threshold)
-    if pick["key"] not in st.session_state["slip"]:
-        return
-    with st.container(border=True):
-        st.caption("Añadido al Parlay. Toca la tarjeta otra vez para quitarlo.")
-        odds = st.number_input(
-            "Cuota Novibet",
-            min_value=1.01,
-            value=None,
-            step=0.05,
-            format="%.2f",
-            key=f"quick_{prefix}_{pick['key']}",
-        )
-        if odds is None:
-            return
-        r = evaluate(pick["market"], pick["pick"], pick["prob_model"], odds, bankroll)
-        st.markdown(f"EV **{r['ev']:+.1%}** | Stake 25% Kelly **{r['stake']:.2f}**")
-        if st.button(
-            "💾 Guardar en Bitácora",
-            key=f"save_{prefix}_{pick['key']}",
-            use_container_width=True,
-        ):
-            save_single(pick, odds, bankroll)
-
-
 def next_tipoff(games: pd.DataFrame, home: str, away: str):
     now = datetime.now(timezone.utc)
     pending = games[
@@ -758,105 +915,10 @@ def next_tipoff(games: pd.DataFrame, home: str, away: str):
     return None
 
 
-def render_nba_team(games: pd.DataFrame, bankroll: float, threshold: float):
-    teams = sorted(set(games["HomeTeam"]) | set(games["AwayTeam"]))
-    teams = [t for t in teams if t in NBA_CODES]
-    home = st.selectbox("Equipo Local", teams, key="nba_home")
-    away = st.selectbox("Equipo Visita", [t for t in teams if t != home], key="nba_away")
-    stats = nba_stats(games, home, away)
-    kickoff = next_tipoff(games, home, away)
-    match = {
-        "home": home,
-        "away": away,
-        "match": f"{home} vs {away}",
-        "referee": "",
-        "kickoff": kickoff,
-    }
-    if kickoff:
-        st.caption(f"📅 {local_kickoff(kickoff)} (México)")
-    if stats is None:
-        st.info(f"Se necesitan al menos {NBA_MIN_GAMES} juegos de local y visita.")
-        return match, None
-
-    st.markdown(
-        f"Esperado: **{stats['points'][0]:.1f} - {stats['points'][1]:.1f}** | "
-        f"Margen {stats['margin'][0]:+.1f} (σ {stats['margin'][1]:.1f}) | "
-        f"Total {stats['total'][0]:.1f} (σ {stats['total'][1]:.1f})"
-    )
-    picks = nba_team_picks(match, stats)
-    refresh_slip(picks)
-    st.subheader("Cuota Mínima Rentable")
-    for pick in picks:
-        nba_card(pick, "nbateam", threshold, bankroll)
-    st.caption(f"Muestra: {stats['games'][0]} juegos (local) y {stats['games'][1]} (visita).")
-    return match, stats
-
-
-def render_nba_players(games, match: dict, stats, bankroll: float, threshold: float):
-    st.subheader(match["match"])
-    try:
-        players = load_nba_players()
-    except (requests.RequestException, ImportError, KeyError, ValueError) as error:
-        st.warning(f"No se pudieron cargar los jugadores NBA: {error}")
-        return
-    codes = [NBA_CODES[match["home"]], NBA_CODES[match["away"]]]
-    squad = players[
-        players["Team"].isin(codes)
-        & (players["G"] >= NBA_PLAYER_MIN_GAMES)
-        & (players["MP"] >= NBA_PLAYER_MIN_MINUTES)
-    ].sort_values("PTS", ascending=False)
-    if squad.empty:
-        st.info("Sin datos de jugadores para este partido.")
-        return
-    labels = {f"{row['Player']} ({row['Team']})": row for _, row in squad.iterrows()}
-    player = labels[st.selectbox("Jugador", list(labels), key="nba_player")]
-
-    factor = 1.0
-    if stats:
-        side = 0 if player["Team"] == codes[0] else 1
-        name = match["home"] if side == 0 else match["away"]
-        scored = pd.concat(
-            [
-                games.loc[games["HomeTeam"] == name, "HomeScore"],
-                games.loc[games["AwayTeam"] == name, "AwayScore"],
-            ]
-        ).mean()
-        if scored > 0:
-            factor = float(np.clip(stats["points"][side] / scored, 0.9, 1.1))
-
-    st.caption(
-        f"Promedios: {player['PTS']:.1f} pts · {player['TRB']:.1f} reb · "
-        f"{player['AST']:.1f} ast en {player['G']:.0f} juegos. Desviación estimada a partir "
-        "del promedio. Confirma que juegue."
-    )
-    picks = nba_player_picks(match, player, factor)
-    refresh_slip(picks)
-    market = st.radio("Mercado", ["Todos", *NBA_PROPS], horizontal=True, key="nba_prop")
-    for pick in picks:
-        if market in ("Todos", pick["market"]):
-            nba_card(pick, "nbaplayer", threshold, bankroll)
-
-
 def toggle_pick(pick: dict):
     slip = st.session_state["slip"]
     if slip.pop(pick["key"], None) is None:
         slip[pick["key"]] = pick
-
-
-def pick_card(pick: dict, prefix: str, threshold: float, show_match: bool = False):
-    selected = pick["key"] in st.session_state["slip"]
-    high = pick["prob_model"] >= threshold
-    light = "✅" if selected else ("🟢" if high else "⚪")
-    title = f"{pick['match']} | " if show_match else ""
-    st.button(
-        f"{light} {title}{pick['market']}: {pick['pick']} — Cuota mín. **@{pick['min_odds']:.2f}** "
-        f"· Prob {pick['prob_model']:.1%}",
-        key=f"{prefix}_{pick['key']}",
-        type="primary" if selected else "secondary",
-        use_container_width=True,
-        on_click=toggle_pick,
-        args=(pick,),
-    )
 
 
 def refresh_slip(picks: list):
@@ -866,31 +928,181 @@ def refresh_slip(picks: list):
             slip[pick["key"]] = pick
 
 
-def render_match(data: pd.DataFrame, threshold: float):
-    teams = sorted(set(data["HomeTeam"]) | set(data["AwayTeam"]))
-    home = st.selectbox("Equipo Local", teams)
-    away = st.selectbox("Equipo Visita", [t for t in teams if t != home])
-    match_id = f"{home}_{away}"
+def market_card(pick: dict, prefix: str, threshold: float, bankroll: float,
+                show_match: bool = False):
+    uid = f"{prefix}_{pick['key']}"
+    selected = pick["key"] in st.session_state["slip"]
+    level = "high" if pick["prob_model"] >= threshold else "mid"
+    title = pick["market"] + (f" · {pick['match']}" if show_match else "")
+    with st.container(border=True, key=f"card_{uid}"):
+        st.markdown(
+            f'<div class="mk">{html.escape(title)}</div>'
+            f'<div class="pk">{html.escape(pick["pick"])}</div>'
+            f'<span class="badge {level}">Cuota mín. &gt; @{pick["min_odds"]:.2f}</span>',
+            unsafe_allow_html=True,
+        )
+        st.progress(
+            min(max(pick["prob_model"], 0.0), 1.0), text=f"Prob. {pick['prob_model']:.1%}"
+        )
+        with st.container(key=f"row_{uid}"):
+            left, right = st.columns(2)
+            left.button(
+                "✅ En Parlay" if selected else "➕ Parlay",
+                key=f"add_{uid}",
+                type="primary" if selected else "secondary",
+                use_container_width=True,
+                on_click=toggle_pick,
+                args=(pick,),
+            )
+            with right.popover("💰 Cuota", use_container_width=True):
+                odds = st.number_input(
+                    "Cuota Novibet", min_value=1.01, value=None, step=0.05,
+                    format="%.2f", key=f"odds_{uid}",
+                )
+                if odds is None:
+                    st.caption("Escribe la cuota para ver EV y stake.")
+                else:
+                    r = evaluate(
+                        pick["market"], pick["pick"], pick["prob_model"], odds, bankroll
+                    )
+                    st.markdown(
+                        f"EV **{r['ev']:+.1%}** · Stake 25% Kelly **{r['stake']:.2f}**"
+                    )
+                    if st.button("💾 Guardar en Bitácora", key=f"save_{uid}",
+                                 use_container_width=True):
+                        save_single(pick, odds, bankroll)
 
-    home_adj = st.selectbox(f"Bajas: {home}", ADJUSTMENTS, key=f"adj_h_{match_id}")
-    away_adj = st.selectbox(f"Bajas: {away}", ADJUSTMENTS, key=f"adj_a_{match_id}")
 
-    designated = designated_referee(home, away)
-    referees = set(data["Referee"].dropna())
-    if designated:
-        referees.add(designated)
-    options = [LEAGUE_REF] + sorted(referees)
-    referee = st.selectbox(
-        "Árbitro",
-        options,
-        index=options.index(designated) if designated else 0,
-        key=f"ref_{match_id}_{designated}",
+def show_cards(picks: list, prefix: str, threshold: float, bankroll: float):
+    if not picks:
+        st.info("Sin mercados en esta categoría.")
+        return
+    show_all = len(picks) <= CARD_LIMIT or st.toggle(
+        f"Ver los {len(picks)} mercados", key=f"all_{prefix}"
+    )
+    for pick in picks if show_all else picks[:CARD_LIMIT]:
+        market_card(pick, prefix, threshold, bankroll)
+
+
+def select_match(sport: str, home: str, away: str, referee: str, kickoff):
+    st.session_state["selected"][sport] = {
+        "home_team": home, "away_team": away, "referee": referee, "kickoff": kickoff,
+    }
+    st.session_state["home_team"] = home
+    st.session_state["away_team"] = away
+    st.session_state["referee"] = referee
+
+
+def pl_calendar(data: pd.DataFrame) -> list:
+    now = datetime.now(timezone.utc)
+    teams = set(data["HomeTeam"]) | set(data["AwayTeam"])
+    games = []
+    for _, row in upcoming_fixtures().iterrows():
+        kickoff = fixture_kickoff(row)
+        if kickoff is None or kickoff <= now:
+            continue
+        if row["HomeTeam"] not in teams or row["AwayTeam"] not in teams:
+            continue
+        referee = "" if pd.isna(row["Referee"]) else str(row["Referee"]).strip()
+        games.append((row["HomeTeam"], row["AwayTeam"], referee, kickoff))
+    return sorted(games, key=lambda g: g[3])[:10]
+
+
+def nba_calendar() -> list:
+    now = datetime.now(timezone.utc)
+    today = now.astimezone(MEXICO_TZ).date()
+    tomorrow = today + timedelta(days=1)
+    try:
+        events = load_espn_scoreboard(f"{today:%Y%m%d}-{tomorrow:%Y%m%d}")
+    except (requests.RequestException, KeyError, IndexError, ValueError):
+        return []
+    return sorted(
+        [
+            (g["home"], g["away"], "", g["kickoff"])
+            for g in events
+            if g["state"] == "pre" and g["kickoff"] > now
+        ],
+        key=lambda g: g[3],
     )
 
-    row = fixture_row(home, away)
-    kickoff = None if row is None else fixture_kickoff(row)
-    if kickoff:
-        st.caption(f"📅 {local_kickoff(kickoff)} (México)")
+
+def render_calendar(sport: str, games: list, teams: list):
+    chosen = st.session_state["selected"].get(sport)
+    label = "📅 Próximos partidos"
+    if chosen:
+        label += f" · {chosen['home_team']} vs {chosen['away_team']}"
+    with st.expander(label, expanded=chosen is None):
+        if not games:
+            st.caption("Calendario no disponible por ahora: usa el cruce manual.")
+        for start in range(0, len(games), 2):
+            with st.container(key=f"row_cal_{start}"):
+                for offset, column in enumerate(st.columns(2)):
+                    if start + offset >= len(games):
+                        continue
+                    home, away, referee, kickoff = games[start + offset]
+                    active = bool(chosen) and (
+                        chosen["home_team"], chosen["away_team"]
+                    ) == (home, away)
+                    column.button(
+                        f"🕒 {local_kickoff(kickoff)}  \n**{home}**  \nvs {away}",
+                        key=f"match_{start + offset}",
+                        type="primary" if active else "secondary",
+                        use_container_width=True,
+                        on_click=select_match,
+                        args=(sport, home, away, referee, kickoff),
+                    )
+    with st.expander("🔍 Buscar otro cruce manual"):
+        home = st.selectbox("Local", teams, key=f"manual_home_{sport}")
+        away = st.selectbox(
+            "Visita", [t for t in teams if t != home], key=f"manual_away_{sport}"
+        )
+        st.button(
+            "Analizar cruce",
+            key=f"manual_go_{sport}",
+            use_container_width=True,
+            on_click=select_match,
+            args=(sport, home, away, "", None),
+        )
+
+
+def hero(match: dict):
+    when = f"{local_kickoff(match['kickoff'])} (México)" if match["kickoff"] else "Sin fecha"
+    st.markdown(
+        f'<div class="hero">{html.escape(match["home"])} vs {html.escape(match["away"])}'
+        f"<small>{when}</small></div>",
+        unsafe_allow_html=True,
+    )
+
+
+def category_picker() -> str:
+    return st.segmented_control(
+        "Mercados", list(CATEGORIES), default="Todos", key="category",
+        label_visibility="collapsed",
+    ) or "Todos"
+
+
+def render_pl_analysis(data: pd.DataFrame, chosen: dict, bankroll: float, threshold: float):
+    home, away = chosen["home_team"], chosen["away_team"]
+    match_id = f"{home}_{away}"
+    kickoff = chosen["kickoff"]
+    if kickoff is None:
+        row = fixture_row(home, away)
+        kickoff = None if row is None else fixture_kickoff(row)
+    header = st.container()
+
+    with st.expander("⚙️ Bajas y árbitro"):
+        home_adj = st.selectbox(f"Bajas: {home}", ADJUSTMENTS, key=f"adj_h_{match_id}")
+        away_adj = st.selectbox(f"Bajas: {away}", ADJUSTMENTS, key=f"adj_a_{match_id}")
+        designated = chosen["referee"] or designated_referee(home, away)
+        referees = set(data["Referee"].dropna())
+        if designated:
+            referees.add(designated)
+        options = [LEAGUE_REF] + sorted(referees)
+        referee = st.selectbox(
+            "Árbitro", options,
+            index=options.index(designated) if designated else 0,
+            key=f"ref_{match_id}_{designated}",
+        )
 
     model = match_model(data, home, away, referee, home_adj, away_adj)
     match = {
@@ -900,53 +1112,125 @@ def render_match(data: pd.DataFrame, threshold: float):
         "referee": "" if referee == LEAGUE_REF else referee,
         "kickoff": kickoff,
     }
-    picks = team_picks(match, model)
-    refresh_slip(picks)
-
-    st.subheader("Cuota Mínima Rentable")
+    with header:
+        hero(match)
     st.caption(
-        f"Goles esperados {model['lam_h']:.2f} - {model['lam_a']:.2f}. "
-        "Apuesta solo si Novibet paga igual o más."
+        f"Goles esperados {model['lam_h']:.2f} - {model['lam_a']:.2f} · Muestra "
+        f"{model['games'][0]}/{model['games'][1]} · Apuesta solo si Novibet paga más."
     )
-    markets = list(dict.fromkeys(p["market"] for p in picks))
-    chosen = st.multiselect("Filtrar mercados", markets, placeholder="Todos")
-    for pick in picks:
-        if not chosen or pick["market"] in chosen:
-            pick_card(pick, "team", threshold)
-    st.caption(
-        f"Muestra: {model['games'][0]} partidos (local) y {model['games'][1]} (visita). "
-        "Tarjetas = amarillas + rojas; verifica la regla de conteo en Novibet."
-    )
-    return match, model
+    category = category_picker()
+    wanted = CATEGORIES[category]
+    team = team_picks(match, model)
+    refresh_slip(team)
+
+    players = []
+    if category in ("Todos", "Jugadores"):
+        try:
+            squad = load_fpl()
+            extended = {**match, "lam_h": model["lam_h"], "lam_a": model["lam_a"]}
+            players = player_picks(extended, squad, data, home, model["lam_h"])
+            players += player_picks(extended, squad, data, away, model["lam_a"])
+        except (requests.RequestException, KeyError, ValueError) as error:
+            st.warning(f"No se pudo cargar la API de Fantasy Premier League: {error}")
+        refresh_slip(players)
+
+    if category == "Jugadores":
+        prop = st.pills(
+            "Jugadores", ["Anota Gol", "1+ Asistencia"], default="Anota Gol",
+            key="pl_prop", label_visibility="collapsed",
+        ) or "Anota Gol"
+        picks = [p for p in players if p["market"] == prop]
+        st.caption("Estimación por xG/xA y minutos. Confirma la alineación.")
+    else:
+        picks = [p for p in team if wanted is None or p["market"] in wanted] + players
+    show_cards(by_probability(picks), "pl", threshold, bankroll)
+    st.caption("Tarjetas = amarillas + rojas; verifica la regla de conteo en Novibet.")
 
 
-def render_players(data: pd.DataFrame, match: dict, model: dict, threshold: float):
-    st.subheader(match["match"])
-    try:
-        players = load_fpl()
-        match = {**match, "lam_h": model["lam_h"], "lam_a": model["lam_a"]}
-        picks = by_probability(
-            player_picks(match, players, data, match["home"], model["lam_h"])
-            + player_picks(match, players, data, match["away"], model["lam_a"])
-        )
-    except (requests.RequestException, KeyError, ValueError) as error:
-        st.warning(f"No se pudo cargar la API de Fantasy Premier League: {error}")
-        return
-    if not picks:
+def render_nba_squad(games: pd.DataFrame, match: dict, stats, bankroll: float,
+                     threshold: float):
+    home, away = match["home"], match["away"]
+    codes = [NBA_CODES[home], NBA_CODES[away]]
+    players, source = bref_players_or_none(), "Basketball-Reference (temporada)"
+    if players is None:
+        try:
+            players = load_espn_players(home, away, datetime.now(MEXICO_TZ).date())
+            source = f"ESPN (últimos {NBA_MATCHES} juegos)"
+        except (requests.RequestException, KeyError, IndexError, ValueError) as error:
+            st.warning(f"No se pudieron cargar los jugadores NBA: {error}")
+            return
+    squad = players[
+        players["Team"].isin(codes)
+        & (players["G"] >= NBA_PLAYER_MIN_GAMES)
+        & (players["MP"] >= NBA_PLAYER_MIN_MINUTES)
+    ].sort_values("PTS", ascending=False)
+    if squad.empty:
         st.info("Sin datos de jugadores para este partido.")
         return
-    refresh_slip(picks)
+    labels = {f"{row['Player']} ({row['Team']})": row for _, row in squad.iterrows()}
+    key = f"nba_player_{home}_{away}"
+    first = next(iter(labels))
+    name = st.pills(
+        "Jugador", list(labels)[:10], default=first, key=key, label_visibility="collapsed"
+    ) or first
+    player = labels[name]
+
+    factor = 1.0
+    if stats:
+        side = 0 if player["Team"] == codes[0] else 1
+        team = home if side == 0 else away
+        scored = pd.concat(
+            [
+                games.loc[games["HomeTeam"] == team, "HomeScore"],
+                games.loc[games["AwayTeam"] == team, "AwayScore"],
+            ]
+        ).mean()
+        if scored > 0:
+            factor = float(np.clip(stats["points"][side] / scored, 0.9, 1.1))
+
     st.caption(
-        "Estimación por xG/xA y minutos de la temporada. Confirma la alineación; "
-        "cambia el partido en la pestaña Equipo."
+        f"{name}: {player['PTS']:.1f} pts · {player['TRB']:.1f} reb · {player['AST']:.1f} ast "
+        f"en {player['G']:.0f} juegos · {source}. Desviación estimada. Confirma que juegue."
     )
-    market = st.radio(
-        "Mercado", ["Todos", "Anota Gol", "1+ Asistencia"], horizontal=True
+    picks = nba_player_picks(match, player, factor)
+    refresh_slip(picks)
+    show_cards(picks, "nbaplayer", threshold, bankroll)
+
+
+def render_nba_analysis(games: pd.DataFrame, chosen: dict, bankroll: float, threshold: float):
+    home, away = chosen["home_team"], chosen["away_team"]
+    match = {
+        "home": home,
+        "away": away,
+        "match": f"{home} vs {away}",
+        "referee": "",
+        "kickoff": chosen["kickoff"] or next_tipoff(games, home, away),
+    }
+    hero(match)
+    stats = nba_stats(games, home, away)
+    if stats:
+        st.caption(
+            f"Esperado {stats['points'][0]:.1f} - {stats['points'][1]:.1f} · Margen "
+            f"{stats['margin'][0]:+.1f} · Total {stats['total'][0]:.1f} · Muestra "
+            f"{stats['games'][0]}/{stats['games'][1]}"
+        )
+    category = category_picker()
+    if category == "Jugadores":
+        render_nba_squad(games, match, stats, bankroll, threshold)
+        return
+    if category == "Córners/Tarjetas":
+        st.info("Esta categoría es solo de fútbol.")
+        return
+    if stats is None:
+        st.info(f"Se necesitan al menos {NBA_MIN_GAMES} juegos de local y visita.")
+        return
+    picks = nba_team_picks(match, stats)
+    refresh_slip(picks)
+    wanted = CATEGORIES[category]
+    show_cards(
+        [p for p in picks if wanted is None or p["market"] in wanted],
+        "nbateam", threshold, bankroll,
     )
-    shown = [p for p in picks if market in ("Todos", p["market"])]
-    limit = len(shown) if st.toggle("Ver todos los jugadores") else 20
-    for pick in shown[:limit]:
-        pick_card(pick, "player", threshold)
 
 
 def scan(data: pd.DataFrame, threshold: float, window: timedelta | None) -> list:
@@ -973,7 +1257,7 @@ def scan(data: pd.DataFrame, threshold: float, window: timedelta | None) -> list
     return by_probability(rows)
 
 
-def render_scanner(data: pd.DataFrame, threshold: float):
+def render_scanner(data: pd.DataFrame, threshold: float, bankroll: float):
     window_label = st.selectbox("Ventana de tiempo", list(SCAN_WINDOWS), index=0)
     if st.button("🔎 Escanear Jornada", type="primary", use_container_width=True):
         st.session_state["scan_results"] = scan(data, threshold, SCAN_WINDOWS[window_label])
@@ -987,7 +1271,7 @@ def render_scanner(data: pd.DataFrame, threshold: float):
     for pick in results[:SCAN_LIMIT]:
         if pick["kickoff"]:
             st.caption(f"📅 {local_kickoff(pick['kickoff'])} (México)")
-        pick_card(pick, "scan", threshold, show_match=True)
+        market_card(pick, "scan", threshold, bankroll, show_match=True)
 
 
 def parlay_builder(bankroll: float):
@@ -997,7 +1281,7 @@ def parlay_builder(bankroll: float):
         if pick["kickoff"] and pick["kickoff"] <= now:
             del slip[key]
 
-    with st.container(border=True):
+    with st.container(border=True, key="card_parlay"):
         st.subheader("🎟️ Armador de Parlay")
         picks = by_probability(list(slip.values()))
         if not picks:
@@ -1005,7 +1289,7 @@ def parlay_builder(bankroll: float):
             return
 
         for p in picks:
-            pick_card(p, "slip", 0, show_match=True)
+            market_card(p, "slip", 0, bankroll, show_match=True)
 
         matches = {}
         for p in picks:
@@ -1139,50 +1423,66 @@ st.session_state.setdefault("synced", False)
 st.session_state.setdefault("dirty", set())
 st.session_state.setdefault("removed", set())
 st.session_state.setdefault("slip", {})
+st.session_state.setdefault("selected", {})
 
-sport = st.radio("Deporte", [SOCCER, NBA], horizontal=True)
-st.title("🏀 Cazador de Cuota Mínima" if sport == NBA else "⚽ Cazador de Cuota Mínima")
+sport_label = st.segmented_control(
+    "Deporte", ["⚽ Premier", "🏀 NBA"], default="⚽ Premier", key="sport",
+    label_visibility="collapsed",
+) or "⚽ Premier"
+sport = NBA if sport_label == "🏀 NBA" else SOCCER
 load_bitacora()
 
+data, source = None, ""
 try:
     if sport == NBA:
-        data = load_nba_games()
+        data, source = load_nba_history(datetime.now(MEXICO_TZ).date())
     else:
         data = load_data(season_code(date.today()))
-except (requests.RequestException, pd.errors.ParserError, ImportError, KeyError, ValueError) as error:
+except (requests.RequestException, pd.errors.ParserError, ImportError, KeyError,
+        IndexError, ValueError) as error:
     st.error(f"No se pudieron cargar los resultados: {error}")
-    data = None
 
 if data is not None and data.empty:
     st.warning("La temporada actual aún no tiene partidos.")
     data = None
 
-bankroll = st.number_input("Bankroll", min_value=0.0, value=1000.0, step=100.0)
-threshold = st.slider("Prob. alta (%)", 50, 80, 60) / 100
+if data is not None:
+    teams = sorted(set(data["HomeTeam"]) | set(data["AwayTeam"]))
+    if sport == NBA:
+        teams = [t for t in teams if t in NBA_CODES]
+        games = nba_calendar()
+    else:
+        games = pl_calendar(data)
+    render_calendar(sport, games, teams)
+    if source == "ESPN":
+        st.caption("Resultados NBA desde ESPN (Basketball-Reference no disponible).")
 
-if sport == NBA:
-    tab_team, tab_players, tab_parlay, tab_log = st.tabs(
-        ["🏀 Equipo NBA", "🏃 Jugadores NBA", "🎟️ Parlay", "📒 Bitácora"]
-    )
-    if data is not None:
-        with tab_team:
-            match, stats = render_nba_team(data, bankroll, threshold)
-        with tab_players:
-            render_nba_players(data, match, stats, bankroll, threshold)
-else:
-    tab_team, tab_players, tab_scan, tab_parlay, tab_log = st.tabs(
-        ["⚽ Equipo", "🏃 Jugadores PL", "🔎 Escáner", "🎟️ Parlay", "📒 Bitácora"]
-    )
-    if data is not None:
-        with tab_team:
-            match, model = render_match(data, threshold)
-        with tab_players:
-            render_players(data, match, model, threshold)
-        with tab_scan:
-            render_scanner(data, threshold)
+with st.expander("⚙️ Bankroll y filtros"):
+    bankroll = st.number_input("Bankroll", min_value=0.0, value=1000.0, step=100.0, key="bankroll")
+    threshold = st.slider("Prob. alta (%)", 50, 80, 60, key="threshold") / 100
 
-with tab_parlay:
+names = ["📊 Análisis"] + (["🔎 Escáner"] if sport == SOCCER else []) + ["🎟️ Parlay", "📒 Bitácora"]
+tabs = dict(zip(names, st.tabs(names)))
+
+with tabs["📊 Análisis"]:
+    chosen = st.session_state["selected"].get(sport)
+    if data is None:
+        st.info("Sin datos para analizar.")
+    elif chosen is None:
+        st.info("👆 Toca un partido del calendario.")
+    elif chosen["home_team"] not in teams or chosen["away_team"] not in teams:
+        st.info("Aún no hay resultados de estos equipos.")
+    elif sport == NBA:
+        render_nba_analysis(data, chosen, bankroll, threshold)
+    else:
+        render_pl_analysis(data, chosen, bankroll, threshold)
+
+if sport == SOCCER and data is not None:
+    with tabs["🔎 Escáner"]:
+        render_scanner(data, threshold, bankroll)
+
+with tabs["🎟️ Parlay"]:
     parlay_builder(bankroll)
 
-with tab_log:
+with tabs["📒 Bitácora"]:
     render_log()
