@@ -216,6 +216,78 @@ div[data-baseweb="select"]>div,div[data-baseweb="input"],div[data-baseweb="base-
 """
 
 st.set_page_config(page_title="Cazador de Cuota Mínima", page_icon="⚽", layout="centered")
+EV_MARGEN = 0.03
+
+
+def _activar_semaforo():
+    global market_card, parlay_builder
+    card_original, parlay_original = market_card, parlay_builder
+
+    def market_card(pick, prefix, threshold, bankroll, show_match=False):
+        rentables = st.session_state.setdefault("rentables", {})
+        odds = st.session_state.get(f"odds_{prefix}_{pick['key']}")
+        if odds is None and pick["key"] in rentables:
+            odds = rentables[pick["key"]][1]
+        if odds is None:
+            st.caption(f"⚪ Sin cuota · rentable arriba de @{pick['min_odds']:.2f}")
+        else:
+            ev = pick["prob_model"] * odds - 1
+            if ev >= EV_MARGEN:
+                estado = "🟢 Rentable"
+                rentables[pick["key"]] = (pick, odds)
+            else:
+                estado = "🟡 Al límite" if ev >= 0 else "🔴 No rentable"
+                rentables.pop(pick["key"], None)
+            st.markdown(f"**{estado}** · @{odds:.2f} · EV {ev:+.1%}")
+        card_original(pick, prefix, threshold, bankroll, show_match)
+
+    def agregar(picks):
+        slip = st.session_state["slip"]
+        partidos = {p["match"] for p in slip.values()}
+        for p in picks:
+            if p["match"] not in partidos:
+                slip[p["key"]] = p
+                partidos.add(p["match"])
+
+    def parlay_builder(bankroll):
+        ahora = datetime.now(timezone.utc)
+        candidatos = [
+            (p["prob_model"] * odds - 1, odds, p)
+            for p, odds in st.session_state.get("rentables", {}).values()
+            if not p["kickoff"] or p["kickoff"] > ahora
+        ]
+        candidatos.sort(key=lambda c: c[0], reverse=True)
+        with st.expander(f"🟢 Picks rentables ({len(candidatos)})"):
+            if not candidatos:
+                st.caption("Captura cuotas en los mercados para llenar esta lista.")
+            else:
+                for ev, odds, p in candidatos:
+                    st.markdown(
+                        f"{p['match']} · {p['market']} {p['pick']} · "
+                        f"@{odds:.2f} · EV {ev:+.1%}"
+                    )
+                st.button(
+                    "⚡ Agregar el mejor de cada partido",
+                    key="auto_rentables",
+                    width="stretch",
+                    on_click=agregar,
+                    args=([c[2] for c in candidatos],),
+                )
+        parlay_original(bankroll)
+
+
+class _StSemaforo:
+    def __init__(self, real):
+        self._real = real
+
+    def __getattr__(self, name):
+        return getattr(self._real, name)
+
+    def tabs(self, labels, *args, **kwargs):
+        if "🎟️ Parlay" in labels:
+            _activar_semaforo()
+        return self._real.tabs(labels, *args, **kwargs)
+st = _StSemaforo(st)
 APP_VERSION = "0.1.0"
 DRAFTEA_CSS = """
 <style>
