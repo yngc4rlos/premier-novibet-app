@@ -2040,6 +2040,8 @@ LOG_CSS = """
   padding:.55rem .25rem;text-align:center}
 .log-summary small{display:block;color:#8b949e;font-size:.72rem}
 .log-summary b{font-size:1.05rem;overflow-wrap:anywhere}
+div[role="dialog"]{background:#161b22;color:#e6edf3;border:1px solid #30363d}
+div[role="dialog"] p,div[role="dialog"] h2{color:#e6edf3}
 .ticket{--tone:#e3b341;background:#161b22;border-top:2px dashed #484f58;
   border-bottom:2px dashed #484f58;border-left:6px solid var(--tone);border-radius:6px;
   padding:.8rem .85rem;margin-top:.6rem;overflow-wrap:anywhere}
@@ -2116,6 +2118,37 @@ def log_summary(log: pd.DataFrame) -> str:
     return f'<div class="log-summary">{cells}</div>'
 
 
+def ask_confirmation(entry_id: str, action: str, label: str):
+    st.session_state["confirm_action"] = {"id": entry_id, "action": action, "label": label}
+
+
+def cancel_confirmation():
+    st.session_state.pop("confirm_action", None)
+
+
+@st.dialog("Confirmar acción", on_dismiss=cancel_confirmation)
+def confirm_dialog():
+    pending = st.session_state.get("confirm_action")
+    if not pending:
+        return
+    text = f"¿Confirmas marcar el boleto [{pending['label']}] como [{pending['action']}]?"
+    st.markdown(f"<p>{html.escape(text)}</p>", unsafe_allow_html=True)
+    with st.container(key="row_confirm"):
+        left, right = st.columns(2)
+        confirm = left.button(
+            "✔️ Confirmar", key="confirm_yes", type="primary", width="stretch"
+        )
+        cancel = right.button("✖️ Cancelar", key="confirm_no", width="stretch")
+    if confirm:
+        if pending["action"] == "Eliminar":
+            delete_entry(pending["id"])
+        else:
+            set_result(pending["id"], pending["action"])
+    if confirm or cancel:
+        cancel_confirmation()
+        st.rerun()
+
+
 def render_log():
     st.markdown(LOG_CSS, unsafe_allow_html=True)
     summary = st.container()
@@ -2154,21 +2187,26 @@ def render_log():
     ordered = log.iloc[::-1].sort_values("Fecha", ascending=False, kind="stable")
     for _, row in ordered.iterrows():
         entry_id = row["ID"]
+        match = f"{row['Local']} vs {row['Visita']}" if row["Visita"] else row["Local"]
+        label = f"{match} / {row['Mercado']}"
         st.markdown(ticket_html(row), unsafe_allow_html=True)
         with st.container(key=f"row_log_{entry_id}"):
             won, lost, delete = st.columns(3)
             won.button(
                 "✅ Ganada", key=f"won_{entry_id}", width="stretch",
-                on_click=set_result, args=(entry_id, "Ganada"),
+                on_click=ask_confirmation, args=(entry_id, "Ganada", label),
             )
             lost.button(
                 "❌ Perdida", key=f"lost_{entry_id}", width="stretch",
-                on_click=set_result, args=(entry_id, "Perdida"),
+                on_click=ask_confirmation, args=(entry_id, "Perdida", label),
             )
             delete.button(
                 "🗑️ Borrar", key=f"delete_{entry_id}", width="stretch",
-                on_click=delete_entry, args=(entry_id,),
+                on_click=ask_confirmation, args=(entry_id, "Eliminar", label),
             )
+
+    if st.session_state.get("confirm_action"):
+        confirm_dialog()
 
 
 st.session_state.setdefault("bitacora", empty_log())
