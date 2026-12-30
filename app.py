@@ -102,6 +102,36 @@ CATEGORIES = {
     "Jugadores": set(),
 }
 CARD_LIMIT = 24
+NFL = "🏈 NFL"
+NFL_URL = "https://site.api.espn.com/apis/site/v2/sports/football/nfl"
+LOGO_NFL = "https://a.espncdn.com/i/teamlogos/nfl/500/{}.png"
+NFL_PHOTO = "https://a.espncdn.com/i/headshots/nfl/players/full/{}.png"
+NFL_MATCHES = 8
+NFL_MIN_GAMES = 3
+NFL_MIN_STD_MARGIN = 13.0
+NFL_MIN_STD_TOTAL = 10.0
+NFL_SPREADS = [-6.5, -3.5, -2.5, 2.5, 3.5, 6.5]
+NFL_TOTAL_OFFSETS = [-6, -3, 0, 3, 6]
+NFL_TD_PRIOR, NFL_TD_WEIGHT = 0.2, 3
+# mercado: (columna, posiciones, promedio mínimo, desviación mínima, separación entre líneas)
+NFL_PROPS = {
+    "Yardas por Pase": ("pass_yds", {"QB"}, 50, 45.0, 25),
+    "Yardas por Tierra": ("rush_yds", {"RB", "FB"}, 10, 20.0, 10),
+    "Yardas por Recepción": ("rec_yds", {"WR", "TE"}, 10, 20.0, 10),
+}
+NFL_TEAMS = {
+    "Arizona Cardinals": "ARI", "Atlanta Falcons": "ATL", "Baltimore Ravens": "BAL",
+    "Buffalo Bills": "BUF", "Carolina Panthers": "CAR", "Chicago Bears": "CHI",
+    "Cincinnati Bengals": "CIN", "Cleveland Browns": "CLE", "Dallas Cowboys": "DAL",
+    "Denver Broncos": "DEN", "Detroit Lions": "DET", "Green Bay Packers": "GB",
+    "Houston Texans": "HOU", "Indianapolis Colts": "IND", "Jacksonville Jaguars": "JAX",
+    "Kansas City Chiefs": "KC", "Las Vegas Raiders": "LV", "Los Angeles Chargers": "LAC",
+    "Los Angeles Rams": "LAR", "Miami Dolphins": "MIA", "Minnesota Vikings": "MIN",
+    "New England Patriots": "NE", "New Orleans Saints": "NO", "New York Giants": "NYG",
+    "New York Jets": "NYJ", "Philadelphia Eagles": "PHI", "Pittsburgh Steelers": "PIT",
+    "San Francisco 49ers": "SF", "Seattle Seahawks": "SEA", "Tampa Bay Buccaneers": "TB",
+    "Tennessee Titans": "TEN", "Washington Commanders": "WSH",
+}
 ESPN_SOCCER_TEAMS = "https://site.api.espn.com/apis/site/v2/sports/soccer/eng.1/teams"
 LOGO_SOCCER = "https://a.espncdn.com/i/teamlogos/soccer/500/{}.png"
 LOGO_NBA = "https://a.espncdn.com/i/teamlogos/nba/500/{}.png"
@@ -927,7 +957,11 @@ def nba_player_picks(match: dict, player: pd.Series, factor: float) -> list:
 
 def nba_joint(legs: list) -> float:
     groups = {}
+    independent = 1.0
     for leg in legs:
+        if leg.get("bounds") is None:
+            independent *= leg["prob_model"]
+            continue
         if leg["kind"] == "team":
             variable, low, high = leg["bounds"]
             key, distribution = variable, leg["stats"][variable]
@@ -939,13 +973,13 @@ def nba_joint(legs: list) -> float:
     probability = 1.0
     for distribution, low, high in groups.values():
         probability *= interval_probability(distribution, low, high) if high > low else 0.0
-    return probability
+    return probability * independent
 
 
 def save_single(pick: dict, odds: float, bankroll: float):
     r = evaluate(pick["market"], pick["pick"], pick["prob_model"], odds, bankroll)
-    if pick.get("sport") == "nba":
-        r["market"] = f"NBA {r['market']}"
+    if pick.get("sport") in ("nba", "nfl"):
+        r["market"] = f"{pick['sport'].upper()} {r['market']}"
     register(pick["key"], pick["home"], pick["away"], pick["referee"], r)
 
 
@@ -983,6 +1017,8 @@ def load_soccer_ids() -> dict:
 
 
 def team_logo(team: str) -> str:
+    if team in NFL_TEAMS:
+        return LOGO_NFL.format(NFL_TEAMS[team].lower())
     if team in NBA_CODES:
         code = NBA_CODES[team]
         return LOGO_NBA.format(NBA_LOGO_CODES.get(code, code.lower()))
@@ -1104,9 +1140,9 @@ def pl_charts(model: dict):
     bar_chart("🟨 Tarjetas", lines(model["cards"], [2.5, 3.5, 4.5]), "chart_cards")
 
 
-def nba_charts(picks: list):
+def nba_charts(picks: list, icon: str = "🏀"):
     for title, market, key in (
-        ("🏀 Total de puntos", "Total Puntos", "chart_total"),
+        (f"{icon} Total de puntos", "Total Puntos", "chart_total"),
         ("📏 Hándicaps", "Hándicap", "chart_spread"),
     ):
         bar_chart(
@@ -1286,14 +1322,14 @@ def render_calendar(sport: str, games: list, teams: list):
     if chosen:
         label += f" · {chosen['home_team']} vs {chosen['away_team']}"
     with st.expander(label, expanded=chosen is None):
-        if sport == NBA:
+        if sport in (NBA, NFL):
             days = {}
             for game in games:
                 day = game[3].astimezone(MEXICO_TZ).date()
                 days.setdefault(day_label(day), []).append(game)
             first = next(iter(days))
             picked = st.segmented_control(
-                "Día", list(days), default=first, key="nba_day", label_visibility="collapsed"
+                "Día", list(days), default=first, key=f"day_{sport}", label_visibility="collapsed"
             )
             games = days.get(picked, days[first])
         match_grid(sport, games, chosen)
@@ -1490,6 +1526,358 @@ def render_nba_analysis(games: pd.DataFrame, chosen: dict, bankroll: float, thre
         )
 
 
+def nfl_get(path: str, **params) -> dict:
+    response = requests.get(
+        f"{NFL_URL}/{path}", params=params, headers={"User-Agent": "Mozilla/5.0"}, timeout=30
+    )
+    response.raise_for_status()
+    return response.json()
+
+
+@st.cache_data(ttl=10800, show_spinner="Cargando NFL...")
+def load_nfl_board(year: int = 0, season_type: int = 0, week: int = 0) -> dict:
+    params = {"dates": year, "seasontype": season_type, "week": week} if week else {}
+    payload = nfl_get("scoreboard", **params)
+    games = []
+    for event in payload.get("events", []):
+        try:
+            sides = {c["homeAway"]: c for c in event["competitions"][0]["competitors"]}
+            home = sides["home"]["team"]["displayName"]
+            away = sides["away"]["team"]["displayName"]
+            if home not in NFL_TEAMS or away not in NFL_TEAMS:
+                continue
+            status = event["status"]["type"]
+            games.append(
+                {
+                    "id": event["id"],
+                    "home": home,
+                    "away": away,
+                    "kickoff": datetime.fromisoformat(event["date"].replace("Z", "+00:00")),
+                    "state": status.get("state"),
+                    "completed": bool(status.get("completed")),
+                    "home_score": pd.to_numeric(sides["home"].get("score"), errors="coerce"),
+                    "away_score": pd.to_numeric(sides["away"].get("score"), errors="coerce"),
+                }
+            )
+        except (KeyError, IndexError, TypeError, ValueError):
+            continue
+    season = payload.get("season") or {}
+    return {
+        "year": season.get("year", 0),
+        "type": season.get("type", 2),
+        "week": (payload.get("week") or {}).get("number", 1),
+        "games": games,
+    }
+
+
+def nfl_calendar():
+    """Partidos por jugar de la semana; si ya terminaron, los de la siguiente."""
+    now = datetime.now(timezone.utc)
+
+    def pending(board: dict) -> list:
+        return sorted(
+            [
+                (g["home"], g["away"], "", g["kickoff"])
+                for g in board["games"]
+                if g["state"] == "pre" and g["kickoff"] > now
+            ],
+            key=lambda g: g[3],
+        )
+
+    try:
+        board = load_nfl_board()
+        games = pending(board)
+        if not games and board["type"] in (2, 3):
+            season_type, week = board["type"], board["week"] + 1
+            if season_type == 2 and week > 18:
+                season_type, week = 3, 1
+            games = pending(load_nfl_board(board["year"], season_type, week))
+    except (requests.RequestException, KeyError, ValueError) as error:
+        return [], [f"{type(error).__name__} {error}"]
+    return games, []
+
+
+@st.cache_data(ttl=10800, show_spinner="Cargando resultados NFL...")
+def load_nfl_history() -> pd.DataFrame:
+    board = load_nfl_board()
+    weeks = []
+    if board["type"] == 2:
+        weeks = [(2, w) for w in range(1, board["week"] + 1)]
+    elif board["type"] >= 3:
+        weeks = [(2, w) for w in range(1, 19)]
+        weeks += [(3, w) for w in range(1, min(board["week"], 5) + 1)]
+    rows = []
+    for season_type, week in weeks:
+        for g in load_nfl_board(board["year"], season_type, week)["games"]:
+            done = g["completed"]
+            rows.append(
+                {
+                    "Date": g["kickoff"],
+                    "HomeTeam": g["home"],
+                    "AwayTeam": g["away"],
+                    "HomeScore": g["home_score"] if done else np.nan,
+                    "AwayScore": g["away_score"] if done else np.nan,
+                    "EventId": g["id"],
+                }
+            )
+    columns = ["Date", "HomeTeam", "AwayTeam", "HomeScore", "AwayScore", "EventId"]
+    return pd.DataFrame(rows, columns=columns).drop_duplicates("EventId").sort_values("Date")
+
+
+def nfl_stats(games: pd.DataFrame, home: str, away: str):
+    played = games.dropna(subset=["HomeScore", "AwayScore"])
+    h = played[played["HomeTeam"] == home].tail(NFL_MATCHES)
+    a = played[played["AwayTeam"] == away].tail(NFL_MATCHES)
+    if min(len(h), len(a)) < NFL_MIN_GAMES:
+        return None
+    exp_home = (h["HomeScore"].mean() + a["HomeScore"].mean()) / 2
+    exp_away = (a["AwayScore"].mean() + h["AwayScore"].mean()) / 2
+    margins = [h["HomeScore"] - h["AwayScore"], a["HomeScore"] - a["AwayScore"]]
+    sums = [h["HomeScore"] + h["AwayScore"], a["HomeScore"] + a["AwayScore"]]
+    std_margin = np.sqrt(np.mean([s.var() for s in margins]))
+    std_total = np.sqrt(np.mean([s.var() for s in sums]))
+    return {
+        "margin": (exp_home - exp_away, max(float(std_margin), NFL_MIN_STD_MARGIN)),
+        "total": (exp_home + exp_away, max(float(std_total), NFL_MIN_STD_TOTAL)),
+        "points": (exp_home, exp_away),
+        "games": (len(h), len(a)),
+    }
+
+
+def nfl_pick(match: dict, market: str, pick: str, prob: float, kind: str = "team",
+             **extra) -> dict:
+    result = make_pick(match, market, pick, max(prob, 0.001), kind)
+    result.update(key=f"NFL_{result['key']}", sport="nfl", **extra)
+    return result
+
+
+def nfl_team_picks(match: dict, stats: dict) -> list:
+    home, away = match["home"], match["away"]
+    match = {**match, "stats": stats}
+    options = [
+        ("Moneyline", f"Gana {home}", ("margin", 0, np.inf)),
+        ("Moneyline", f"Gana {away}", ("margin", -np.inf, 0)),
+    ]
+    for line in NFL_SPREADS:
+        options += [
+            ("Hándicap", f"{home} {line:+.1f}", ("margin", -line, np.inf)),
+            ("Hándicap", f"{away} {-line:+.1f}", ("margin", -np.inf, -line)),
+        ]
+    base = np.floor(stats["total"][0]) + 0.5
+    for offset in NFL_TOTAL_OFFSETS:
+        line = float(base + offset)
+        options += [
+            ("Total Puntos", f"Más de {line}", ("total", line, np.inf)),
+            ("Total Puntos", f"Menos de {line}", ("total", -np.inf, line)),
+        ]
+    return by_probability(
+        [
+            nfl_pick(match, m, p, interval_probability(stats[b[0]], b[1], b[2]), bounds=b)
+            for m, p, b in options
+        ]
+    )
+
+
+@st.cache_data(ttl=43200, show_spinner=False)
+def load_nfl_roster(team: str) -> dict:
+    payload = nfl_get(f"teams/{NFL_TEAMS[team].lower()}/roster")
+    roster = {}
+    for group in payload.get("athletes", []):
+        for athlete in group.get("items", [group]):
+            statuses = {str(i.get("status", "")).lower() for i in athlete.get("injuries", [])}
+            if statuses & {"out", "injured reserve", "doubtful"}:
+                continue
+            position = (athlete.get("position") or {}).get("abbreviation", "")
+            roster[str(athlete.get("id"))] = position
+    return roster
+
+
+@st.cache_data(ttl=43200, show_spinner=False)
+def load_nfl_box(event_id: str) -> list:
+    payload = nfl_get("summary", event=event_id)
+    rows = {}
+    for block in payload.get("boxscore", {}).get("players", []):
+        team = block["team"]["displayName"]
+        for table in block.get("statistics", []):
+            category = table.get("name")
+            if category not in ("passing", "rushing", "receiving"):
+                continue
+            labels = table.get("labels", [])
+            for entry in table.get("athletes", []):
+                values = dict(zip(labels, entry.get("stats", [])))
+                athlete = entry["athlete"]
+                row = rows.setdefault(
+                    str(athlete["id"]),
+                    {
+                        "id": str(athlete["id"]), "name": athlete["displayName"], "team": team,
+                        "event": event_id, "pass_yds": 0.0, "rush_yds": 0.0,
+                        "rec_yds": 0.0, "td": 0.0,
+                    },
+                )
+                yards = pd.to_numeric(values.get("YDS"), errors="coerce")
+                column = {"passing": "pass_yds", "rushing": "rush_yds", "receiving": "rec_yds"}
+                row[column[category]] = 0.0 if pd.isna(yards) else float(yards)
+                if category != "passing":
+                    scored = pd.to_numeric(values.get("TD"), errors="coerce")
+                    row["td"] += 0.0 if pd.isna(scored) else float(scored)
+    return list(rows.values())
+
+
+@st.cache_data(ttl=10800, show_spinner="Cargando jugadores NFL...")
+def load_nfl_players(home: str, away: str) -> pd.DataFrame:
+    history = load_nfl_history().dropna(subset=["HomeScore", "AwayScore"])
+    frames = []
+    for team in (home, away):
+        played = history[(history["HomeTeam"] == team) | (history["AwayTeam"] == team)]
+        rows = []
+        for event_id in played["EventId"].tail(NFL_MATCHES):
+            rows += [r for r in load_nfl_box(event_id) if r["team"] == team]
+        if not rows:
+            continue
+        roster = load_nfl_roster(team)
+        frame = pd.DataFrame(rows)
+        frame["position"] = frame["id"].map(roster)
+        frames.append(frame.dropna(subset=["position"]))
+    if not frames:
+        raise ValueError("ESPN sin estadísticas de jugadores")
+    return pd.concat(frames, ignore_index=True)
+
+
+def nfl_td_picks(match: dict, players: pd.DataFrame) -> list:
+    picks = []
+    for (player_id, name, team), games in players.groupby(["id", "name", "team"]):
+        if len(games) < NFL_MIN_GAMES or games["position"].iloc[0] not in (
+            "QB", "RB", "FB", "WR", "TE",
+        ):
+            continue
+        rate = (games["td"].sum() + NFL_TD_PRIOR * NFL_TD_WEIGHT) / (len(games) + NFL_TD_WEIGHT)
+        prob = float(poisson.sf(0, rate))
+        picks.append(
+            nfl_pick(
+                match, "Anytime TD", f"{name} ({NFL_TEAMS[team]})", prob, kind="player",
+                photo_urls=(NFL_PHOTO.format(player_id),),
+            )
+        )
+    return by_probability(picks)
+
+
+def nfl_eligible(players: pd.DataFrame, market: str) -> dict:
+    column, positions, minimum, _, _ = NFL_PROPS[market]
+    found = []
+    for (player_id, name, team), games in players.groupby(["id", "name", "team"]):
+        if len(games) >= NFL_MIN_GAMES and games["position"].iloc[0] in positions:
+            mean = games[column].mean()
+            if mean >= minimum:
+                found.append((mean, f"{name} ({NFL_TEAMS[team]})", player_id, games))
+    found.sort(key=lambda item: item[0], reverse=True)
+    return {label: (player_id, games) for _, label, player_id, games in found}
+
+
+def nfl_yard_picks(match: dict, market: str, label: str, player_id: str,
+                   games: pd.DataFrame) -> list:
+    column, _, _, floor, step = NFL_PROPS[market]
+    mean = float(games[column].mean())
+    distribution = (mean, max(float(games[column].std()), floor))
+    base = np.floor(mean) + 0.5
+    picks = []
+    for offset in (-step, 0, step):
+        line = float(base + offset)
+        if line <= 0:
+            continue
+        for side, bounds in (("Más", (line, np.inf)), ("Menos", (-np.inf, line))):
+            picks.append(
+                nfl_pick(
+                    match, market, f"{label} {side} de {line}",
+                    interval_probability(distribution, *bounds), kind="player",
+                    bounds=bounds, player=player_id, distribution=distribution,
+                    photo_urls=(NFL_PHOTO.format(player_id),),
+                )
+            )
+    return by_probability(picks)
+
+
+def render_nfl_squad(match: dict, bankroll: float, threshold: float):
+    try:
+        players = load_nfl_players(match["home"], match["away"])
+    except (requests.RequestException, KeyError, IndexError, ValueError) as error:
+        st.warning(f"No se pudieron cargar los jugadores NFL: {error}")
+        return
+    market = st.pills(
+        "Mercado de jugador", ["Anytime TD", *NFL_PROPS], default="Anytime TD",
+        key="nfl_prop", label_visibility="collapsed",
+    ) or "Anytime TD"
+    st.caption(f"Últimos {NFL_MATCHES} juegos (ESPN). Confirma titulares y lesiones.")
+    if market == "Anytime TD":
+        picks = nfl_td_picks(match, players)
+    else:
+        labels = nfl_eligible(players, market)
+        if not labels:
+            st.info("Sin jugadores con muestra suficiente.")
+            return
+        first = next(iter(labels))
+        label = st.pills(
+            "Jugador", list(labels), default=first, label_visibility="collapsed",
+            key=f"nfl_player_{market}_{match['match']}",
+        ) or first
+        picks = nfl_yard_picks(match, market, label, *labels[label])
+    refresh_slip(picks)
+    show_cards(picks, "nflplayer", threshold, bankroll)
+
+
+def nfl_kickoff(games: pd.DataFrame, home: str, away: str):
+    now = datetime.now(timezone.utc)
+    pending = games[(games["HomeTeam"] == home) & (games["AwayTeam"] == away)]
+    upcoming = [d.to_pydatetime() for d in pending["Date"] if d > now]
+    return upcoming[0] if upcoming else None
+
+
+def render_nfl_analysis(games: pd.DataFrame, chosen: dict, bankroll: float, threshold: float):
+    home, away = chosen["home_team"], chosen["away_team"]
+    match = {
+        "home": home,
+        "away": away,
+        "match": f"{home} vs {away}",
+        "referee": "",
+        "kickoff": chosen["kickoff"] or nfl_kickoff(games, home, away),
+    }
+    hero(match)
+    stats = nfl_stats(games, home, away)
+    short = f"Se necesitan al menos {NFL_MIN_GAMES} juegos de local y visita."
+    if stats:
+        st.caption(
+            f"Esperado {stats['points'][0]:.1f} - {stats['points'][1]:.1f} · Margen "
+            f"{stats['margin'][0]:+.1f} · Total {stats['total'][0]:.1f} · Muestra "
+            f"{stats['games'][0]}/{stats['games'][1]}"
+        )
+    picks = nfl_team_picks(match, stats) if stats else []
+    cards_tab, charts_tab = st.tabs(["🎯 Mercados", "📊 Gráficas"])
+    with charts_tab:
+        if picks:
+            bar_chart(
+                "🏆 Ganador",
+                [(p["pick"], p["prob_model"]) for p in picks if p["market"] == "Moneyline"],
+                "chart_winner",
+            )
+            nba_charts(picks, "🏈")
+        else:
+            st.info(short)
+    with cards_tab:
+        category = category_picker()
+        if category == "Jugadores":
+            render_nfl_squad(match, bankroll, threshold)
+        elif category == "Córners/Tarjetas":
+            st.info("Esta categoría es solo de fútbol.")
+        elif not picks:
+            st.info(short)
+        else:
+            refresh_slip(picks)
+            wanted = CATEGORIES[category]
+            show_cards(
+                [p for p in picks if wanted is None or p["market"] in wanted],
+                "nflteam", threshold, bankroll,
+            )
+
+
 def scan(data: pd.DataFrame, threshold: float, window: timedelta | None) -> list:
     now = datetime.now(timezone.utc)
     teams = set(data["HomeTeam"]) | set(data["AwayTeam"])
@@ -1554,7 +1942,7 @@ def parlay_builder(bankroll: float):
 
         probability, correlated, assumed = 1.0, [], []
         for name, group in matches.items():
-            if group[0].get("sport") == "nba":
+            if group[0].get("sport") in ("nba", "nfl"):
                 joint = nba_joint(group)
                 probability *= joint
                 separate = float(np.prod([p["prob_model"] for p in group]))
@@ -1615,8 +2003,9 @@ def parlay_builder(bankroll: float):
                 r["pick"] = " + ".join(
                     f"{p['match']}: {p['market']} {p['pick']}" for p in picks
                 )
-                if all(p.get("sport") == "nba" for p in picks):
-                    r["market"] = "Parlay NBA"
+                sports = {p.get("sport") for p in picks}
+                if sports in ({"nba"}, {"nfl"}):
+                    r["market"] = f"Parlay {sports.pop().upper()}"
                 register(f"parlay_{ids}", " + ".join(matches), "", "", r)
 
 
@@ -1683,16 +2072,18 @@ st.session_state.setdefault("slip", {})
 st.session_state.setdefault("selected", {})
 
 sport_label = st.segmented_control(
-    "Deporte", ["⚽ Premier", "🏀 NBA"], default="⚽ Premier", key="sport",
+    "Deporte", ["⚽ Premier", "🏀 NBA", "🏈 NFL"], default="⚽ Premier", key="sport",
     label_visibility="collapsed",
 ) or "⚽ Premier"
-sport = NBA if sport_label == "🏀 NBA" else SOCCER
+sport = {"🏀 NBA": NBA, "🏈 NFL": NFL}.get(sport_label, SOCCER)
 load_bitacora()
 
 data, source = None, ""
 try:
     if sport == NBA:
         data, source = load_nba_history(datetime.now(MEXICO_TZ).date())
+    elif sport == NFL:
+        data = load_nfl_history()
     else:
         data = load_data(season_code(date.today()))
 except (requests.RequestException, pd.errors.ParserError, ImportError, KeyError,
@@ -1712,6 +2103,12 @@ if sport == NBA:
         st.caption("ESPN no respondió · " + errors[0][:160])
     if source == "ESPN":
         st.caption("Resultados NBA desde ESPN (Basketball-Reference no disponible).")
+elif sport == NFL:
+    teams = sorted(NFL_TEAMS)
+    games, errors = nfl_calendar()
+    render_calendar(sport, games, teams)
+    if errors:
+        st.caption("ESPN no respondió · " + errors[0][:160])
 elif data is not None:
     teams = sorted(set(data["HomeTeam"]) | set(data["AwayTeam"]))
     render_calendar(sport, pl_calendar(data), teams)
@@ -1733,6 +2130,8 @@ with tabs["📊 Análisis"]:
         st.info("Aún no hay resultados de estos equipos.")
     elif sport == NBA:
         render_nba_analysis(data, chosen, bankroll, threshold)
+    elif sport == NFL:
+        render_nfl_analysis(data, chosen, bankroll, threshold)
     else:
         render_pl_analysis(data, chosen, bankroll, threshold)
 
