@@ -216,9 +216,44 @@ div[data-baseweb="select"]>div,div[data-baseweb="input"],div[data-baseweb="base-
 """
 
 st.set_page_config(page_title="Cazador de Cuota Mínima", page_icon="⚽", layout="centered")
+APP_VERSION = "0.1.0"
+DRAFTEA_CSS = """
+<style>
+.stApp,[data-testid="stHeader"]{background:#0A0D14!important;color:#F8FAFC!important}
+.stApp [class*="st-key-card_"],.stApp [data-testid="stExpander"] details,
+.stApp .hero,.stApp .log-summary div,.stApp .ticket{
+  background:#121824!important;border-radius:16px!important}
+.stApp [class*="st-key-card_"],.stApp [data-testid="stExpander"] details,
+.stApp .hero,.stApp .log-summary div{border:1px solid #1E293B!important}
+.stApp .ticket{border-top-color:#1E293B!important;border-bottom-color:#1E293B!important}
+.stApp .ticket:not(.won):not(.lost):not(.void){--tone:#60A5FA}
+[data-testid="stPopoverBody"],div[role="dialog"]{
+  background:#121824!important;border:1px solid #1E293B!important;border-radius:16px!important}
+.stApp button{background:#121824!important;border-color:#1E293B!important;color:#F8FAFC!important}
+.stApp [data-testid^="stBaseButton-primary"],
+.stApp [data-testid="stBaseButton-segmented_controlActive"],
+.stApp [data-testid="stBaseButton-pillsActive"]{
+  background:#2563EB!important;border-color:#0066FF!important;color:#fff!important}
+.stApp [data-baseweb="tab"]{background:transparent!important}
+.stApp [data-baseweb="tab"][aria-selected="true"] p{color:#60A5FA!important}
+[data-baseweb="tab-highlight"],[data-testid="stSlider"] [role="slider"]{background:#0066FF!important}
+[data-testid="stProgress"] [role="progressbar"]>div>div>div{background:#2563EB!important}
+.stApp .badge.high{background:#2563EB!important;color:#fff!important;border-color:#0066FF!important}
+.stApp .badge.mid{background:#172036!important;color:#93C5FD!important;border-color:#1E3A8A!important}
+.js-plotly-plot .main-svg{background:transparent!important}
+.js-plotly-plot .bg{fill:transparent!important}
+[data-testid="stPlotlyChart"]{background:#121824;border:1px solid #1E293B;border-radius:16px}
+.js-plotly-plot path[style*="rgb(46, 160, 67)"]{fill:#0066FF!important}
+.js-plotly-plot path[style*="rgb(158, 106, 3)"]{fill:#475569!important}
+.appbar{display:none!important}
+.block-container::before{content:"⚽ Cazador de Cuota · v__V__";display:block;
+  text-align:center;font-weight:800;color:#93C5FD}
+.block-container::after{content:"v__V__"!important;display:block;
+  text-align:center;color:#64748B;font-size:.75rem}
+</style>
+"""
+st.markdown(DRAFTEA_CSS.replace("__V__", APP_VERSION), unsafe_allow_html=True)
 st.markdown(CSS, unsafe_allow_html=True)
-
-
 def season_code(today: date) -> str:
     start = today.year if today.month >= 8 else today.year - 1
     return f"{start % 100:02d}{(start + 1) % 100:02d}"
