@@ -23,6 +23,7 @@ BASE_URL = "https://www.football-data.co.uk"
 FPL_URL = "https://fantasy.premierleague.com/api/bootstrap-static/"
 GITHUB_URL = "https://api.github.com/repos/{repo}/contents/{path}"
 USERS_FILE = "usuarios.json"
+PUT_ATTEMPTS = 3  # intento inicial y reintentos si el sha quedó viejo
 LEGACY_LOG = "bitacora.csv"
 OWNER_USER = "carlos"
 DEFAULT_BANKROLL = 1000.0
@@ -578,6 +579,7 @@ def github_request(method: str, path: str, **kwargs) -> requests.Response:
         headers={
             "Authorization": f"token {st.secrets['GITHUB_TOKEN']}",
             "Accept": "application/vnd.github+json",
+            "Cache-Control": "no-cache",
         },
         timeout=20,
         **kwargs,
@@ -604,6 +606,26 @@ def write_github_file(path: str, content: bytes, sha) -> requests.Response:
     if sha:
         body["sha"] = sha
     return github_request("PUT", path, json=body)
+
+
+def update_github_file(path: str, build) -> bool:
+    """GET, build(contenido) y PUT; ante 409/422 repite todo con el sha más reciente.
+
+    build recibe el contenido actual (None si no existe) y devuelve los bytes a
+    escribir, o None para no escribir. Se vuelve a llamar en cada reintento para no
+    pisar cambios guardados por otra sesión.
+    """
+    for attempt in range(PUT_ATTEMPTS):
+        raw, sha = read_github_file(path)
+        content = build(raw)
+        if content is None:
+            return False
+        response = write_github_file(path, content, sha)
+        if response.status_code not in (409, 422) or attempt == PUT_ATTEMPTS - 1:
+            break
+        time.sleep(attempt + 1)
+    response.raise_for_status()
+    return True
 
 
 def log_path(user: str = "") -> str:
@@ -640,16 +662,17 @@ def load_bitacora():
 
 def save_bitacora_to_github(df: pd.DataFrame) -> bool:
     removed = st.session_state["removed"]
+    merged = empty_log()
+
+    def build(raw):
+        nonlocal merged
+        remote = empty_log() if raw is None else parse_log(raw)
+        merged = combine_logs(remote, df)
+        merged = merged[~merged["ID"].isin(removed)].reset_index(drop=True)
+        return merged.to_csv(index=False).encode("utf-8-sig")
+
     try:
-        for _ in range(3):
-            remote, sha = read_bitacora_from_github()
-            merged = combine_logs(remote, df)
-            merged = merged[~merged["ID"].isin(removed)].reset_index(drop=True)
-            content = merged.to_csv(index=False).encode("utf-8-sig")
-            response = write_github_file(log_path(), content, sha)
-            if response.status_code not in (409, 422):
-                break
-        response.raise_for_status()
+        update_github_file(log_path(), build)
     except (requests.RequestException, KeyError, FileNotFoundError, ValueError) as error:
         st.error(f"No se guardó en GitHub. {github_error(error)}")
         st.toast("⚠️ Cambios pendientes de guardar")
@@ -673,16 +696,15 @@ def read_users():
 
 def update_users(change) -> bool:
     """Aplica change(users) sobre la versión más reciente; False si change la rechaza."""
-    for _ in range(3):
-        users, sha = read_users()
+    def build(raw):
+        users = {} if raw is None else json.loads(raw.decode("utf-8-sig"))
+        if not isinstance(users, dict):
+            raise ValueError("usuarios.json no válido")
         if change(users) is False:
-            return False
-        content = json.dumps(users, ensure_ascii=False, indent=2).encode("utf-8")
-        response = write_github_file(USERS_FILE, content, sha)
-        if response.status_code not in (409, 422):
-            break
-    response.raise_for_status()
-    return True
+            return None
+        return json.dumps(users, ensure_ascii=False, indent=2).encode("utf-8")
+
+    return update_github_file(USERS_FILE, build)
 
 
 def hash_pin(pin: str, salt: str) -> str:
@@ -691,17 +713,17 @@ def hash_pin(pin: str, salt: str) -> str:
 
 def ensure_user_log(user: str):
     """Crea bitacora_{usuario}.csv si falta; el dueño hereda bitacora.csv."""
-    if read_github_file(log_path(user))[0] is not None:
-        return
-    log = empty_log()
-    if user == OWNER_USER:
-        legacy, _ = read_github_file(LEGACY_LOG)
-        if legacy is not None:
-            log = parse_log(legacy)
-    content = log.to_csv(index=False).encode("utf-8-sig")
-    response = write_github_file(log_path(user), content, None)
-    if response.status_code != 422:  # 422: ya lo creó otra sesión
-        response.raise_for_status()
+    def build(raw):
+        if raw is not None:
+            return None
+        log = empty_log()
+        if user == OWNER_USER:
+            legacy, _ = read_github_file(LEGACY_LOG)
+            if legacy is not None:
+                log = parse_log(legacy)
+        return log.to_csv(index=False).encode("utf-8-sig")
+
+    update_github_file(log_path(user), build)
 
 
 def start_session(user: str, bankroll: float):
