@@ -99,6 +99,7 @@ CATEGORIES = {
     "Jugadores": set(),
 }
 CARD_LIMIT = 24
+CALENDAR_DAYS = 4  # hoy y los siguientes 3 días
 
 CSS = """
 <style>
@@ -662,7 +663,12 @@ def load_nba_players() -> pd.DataFrame:
 
 
 def espn_team(name: str) -> str:
-    return "Los Angeles Clippers" if name == "LA Clippers" else name
+    """Traduce un nombre de ESPN al nombre usado en la app (por el apodo, que es único)."""
+    words = str(name).split()
+    if not words:
+        return ""
+    nicknames = {team.split()[-1].lower(): team for team in NBA_CODES}
+    return nicknames.get(words[-1].lower(), str(name))
 
 
 @st.cache_data(ttl=10800, show_spinner="Cargando marcador NBA...")
@@ -676,26 +682,29 @@ def load_espn_scoreboard(dates: str) -> list:
     response.raise_for_status()
     games = []
     for event in response.json().get("events", []):
-        competition = event["competitions"][0]
-        sides = {c["homeAway"]: c for c in competition["competitors"]}
-        home = espn_team(sides["home"]["team"]["displayName"])
-        away = espn_team(sides["away"]["team"]["displayName"])
-        if home not in NBA_CODES or away not in NBA_CODES:
+        try:
+            competition = event["competitions"][0]
+            sides = {c["homeAway"]: c for c in competition["competitors"]}
+            home = espn_team(sides["home"]["team"]["displayName"])
+            away = espn_team(sides["away"]["team"]["displayName"])
+            if home not in NBA_CODES or away not in NBA_CODES:
+                continue
+            status = event["status"]["type"]
+            games.append(
+                {
+                    "id": event["id"],
+                    "home": home,
+                    "away": away,
+                    "kickoff": datetime.fromisoformat(event["date"].replace("Z", "+00:00")),
+                    "state": status.get("state"),
+                    "completed": bool(status.get("completed")),
+                    "preseason": event.get("season", {}).get("type") == 1,
+                    "home_score": pd.to_numeric(sides["home"].get("score"), errors="coerce"),
+                    "away_score": pd.to_numeric(sides["away"].get("score"), errors="coerce"),
+                }
+            )
+        except (KeyError, IndexError, TypeError, ValueError):
             continue
-        status = event["status"]["type"]
-        games.append(
-            {
-                "id": event["id"],
-                "home": home,
-                "away": away,
-                "kickoff": datetime.fromisoformat(event["date"].replace("Z", "+00:00")),
-                "state": status.get("state"),
-                "completed": bool(status.get("completed")),
-                "preseason": event.get("season", {}).get("type") == 1,
-                "home_score": pd.to_numeric(sides["home"].get("score"), errors="coerce"),
-                "away_score": pd.to_numeric(sides["away"].get("score"), errors="coerce"),
-            }
-        )
     return games
 
 
@@ -1008,61 +1017,92 @@ def pl_calendar(data: pd.DataFrame) -> list:
     return sorted(games, key=lambda g: g[3])[:10]
 
 
-def nba_calendar() -> list:
+def nba_calendar():
+    """Partidos por jugar de hoy y los siguientes 3 días (hora de México)."""
     now = datetime.now(timezone.utc)
     today = now.astimezone(MEXICO_TZ).date()
-    tomorrow = today + timedelta(days=1)
-    try:
-        events = load_espn_scoreboard(f"{today:%Y%m%d}-{tomorrow:%Y%m%d}")
-    except (requests.RequestException, KeyError, IndexError, ValueError):
-        return []
-    return sorted(
-        [
-            (g["home"], g["away"], "", g["kickoff"])
-            for g in events
-            if g["state"] == "pre" and g["kickoff"] > now
-        ],
-        key=lambda g: g[3],
+    games, errors = {}, []
+    for offset in range(CALENDAR_DAYS):
+        day = today + timedelta(days=offset)
+        try:
+            events = load_espn_scoreboard(f"{day:%Y%m%d}")
+        except (requests.RequestException, KeyError, ValueError) as error:
+            errors.append(f"{day:%d/%m}: {type(error).__name__} {error}")
+            continue
+        for g in events:
+            if g["state"] == "pre" and g["kickoff"] > now:
+                games[g["id"]] = (g["home"], g["away"], "", g["kickoff"])
+    return sorted(games.values(), key=lambda g: g[3]), errors
+
+
+def day_label(day: date) -> str:
+    today = datetime.now(MEXICO_TZ).date()
+    if day == today:
+        return "Hoy"
+    if day == today + timedelta(days=1):
+        return "Mañana"
+    names = ["Lun", "Mar", "Mié", "Jue", "Vie", "Sáb", "Dom"]
+    return f"{names[day.weekday()]} {day:%d/%m}"
+
+
+def manual_picker(sport: str, teams: list):
+    home = st.selectbox("Local", teams, key=f"manual_home_{sport}")
+    away = st.selectbox(
+        "Visita", [t for t in teams if t != home], key=f"manual_away_{sport}"
     )
+    st.button(
+        "Analizar cruce",
+        key=f"manual_go_{sport}",
+        use_container_width=True,
+        on_click=select_match,
+        args=(sport, home, away, "", None),
+    )
+
+
+def match_grid(sport: str, games: list, chosen):
+    for start in range(0, len(games), 2):
+        with st.container(key=f"row_cal_{start}"):
+            for offset, column in enumerate(st.columns(2)):
+                if start + offset >= len(games):
+                    continue
+                home, away, referee, kickoff = games[start + offset]
+                active = bool(chosen) and (
+                    chosen["home_team"], chosen["away_team"]
+                ) == (home, away)
+                column.button(
+                    f"🕒 {local_kickoff(kickoff)}  \n**{home}**  \nvs {away}",
+                    key=f"match_{start + offset}",
+                    type="primary" if active else "secondary",
+                    use_container_width=True,
+                    on_click=select_match,
+                    args=(sport, home, away, referee, kickoff),
+                )
 
 
 def render_calendar(sport: str, games: list, teams: list):
     chosen = st.session_state["selected"].get(sport)
+    if not games:
+        with st.container(border=True, key="card_manual"):
+            st.caption("📅 Calendario sin partidos por ahora. Elige el cruce:")
+            manual_picker(sport, teams)
+        return
     label = "📅 Próximos partidos"
     if chosen:
         label += f" · {chosen['home_team']} vs {chosen['away_team']}"
     with st.expander(label, expanded=chosen is None):
-        if not games:
-            st.caption("Calendario no disponible por ahora: usa el cruce manual.")
-        for start in range(0, len(games), 2):
-            with st.container(key=f"row_cal_{start}"):
-                for offset, column in enumerate(st.columns(2)):
-                    if start + offset >= len(games):
-                        continue
-                    home, away, referee, kickoff = games[start + offset]
-                    active = bool(chosen) and (
-                        chosen["home_team"], chosen["away_team"]
-                    ) == (home, away)
-                    column.button(
-                        f"🕒 {local_kickoff(kickoff)}  \n**{home}**  \nvs {away}",
-                        key=f"match_{start + offset}",
-                        type="primary" if active else "secondary",
-                        use_container_width=True,
-                        on_click=select_match,
-                        args=(sport, home, away, referee, kickoff),
-                    )
+        if sport == NBA:
+            days = {}
+            for game in games:
+                day = game[3].astimezone(MEXICO_TZ).date()
+                days.setdefault(day_label(day), []).append(game)
+            first = next(iter(days))
+            picked = st.segmented_control(
+                "Día", list(days), default=first, key="nba_day", label_visibility="collapsed"
+            )
+            games = days.get(picked, days[first])
+        match_grid(sport, games, chosen)
     with st.expander("🔍 Buscar otro cruce manual"):
-        home = st.selectbox("Local", teams, key=f"manual_home_{sport}")
-        away = st.selectbox(
-            "Visita", [t for t in teams if t != home], key=f"manual_away_{sport}"
-        )
-        st.button(
-            "Analizar cruce",
-            key=f"manual_go_{sport}",
-            use_container_width=True,
-            on_click=select_match,
-            args=(sport, home, away, "", None),
-        )
+        manual_picker(sport, teams)
 
 
 def hero(match: dict):
@@ -1446,16 +1486,18 @@ if data is not None and data.empty:
     st.warning("La temporada actual aún no tiene partidos.")
     data = None
 
-if data is not None:
-    teams = sorted(set(data["HomeTeam"]) | set(data["AwayTeam"]))
-    if sport == NBA:
-        teams = [t for t in teams if t in NBA_CODES]
-        games = nba_calendar()
-    else:
-        games = pl_calendar(data)
+teams, errors = [], []
+if sport == NBA:
+    teams = sorted(NBA_CODES)
+    games, errors = nba_calendar()
     render_calendar(sport, games, teams)
+    if errors:
+        st.caption("ESPN no respondió · " + errors[0][:160])
     if source == "ESPN":
         st.caption("Resultados NBA desde ESPN (Basketball-Reference no disponible).")
+elif data is not None:
+    teams = sorted(set(data["HomeTeam"]) | set(data["AwayTeam"]))
+    render_calendar(sport, pl_calendar(data), teams)
 
 with st.expander("⚙️ Bankroll y filtros"):
     bankroll = st.number_input("Bankroll", min_value=0.0, value=1000.0, step=100.0, key="bankroll")
