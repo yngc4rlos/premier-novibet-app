@@ -476,7 +476,7 @@ def parlay_builder(picks: list, bankroll: float):
     with st.container(border=True):
         st.subheader("🎟️ Armador de Parlay (Picks seleccionados)")
         if len(picks) < 2:
-            st.caption("Marca 2 o más picks para armar el parlay.")
+            st.caption("Toca 2 o más picks para armar el parlay.")
             return
 
         matches = {}
@@ -528,7 +528,9 @@ def parlay_builder(picks: list, bankroll: float):
         st.metric("Edge del Parlay", f"{r['edge']:+.1%}")
         st.metric("Stake sugerido (25% Kelly)", f"{r['stake']:.2f}")
 
-        if st.button("💾 Guardar Parlay en Bitácora", type="primary"):
+        if st.button(
+            "💾 Guardar Parlay en Bitácora", type="primary", use_container_width=True
+        ):
             r["pick"] = " + ".join(f"{p['match']}: {p['market']} {p['pick']}" for p in picks)
             register(f"parlay_{ids}", " + ".join(matches), "", "", r)
 
@@ -536,12 +538,11 @@ def parlay_builder(picks: list, bankroll: float):
 def render_scanner(data: pd.DataFrame, bankroll: float, threshold: float):
     window_label = st.selectbox("Ventana de tiempo", list(SCAN_WINDOWS), index=0)
 
-    if st.button("🔎 Escanear Jornada", type="primary"):
+    if st.button("🔎 Escanear Jornada", type="primary", use_container_width=True):
         found, error = scan(data, bankroll, threshold, SCAN_WINDOWS[window_label])
         st.session_state["scan_results"] = found
         st.session_state["scan_error"] = error
-        for key in [k for k in st.session_state if str(k).startswith("chk_")]:
-            del st.session_state[key]
+        st.session_state["selected_parlay_idx"] = set()
 
     results = st.session_state.get("scan_results")
     if results is None:
@@ -553,28 +554,40 @@ def render_scanner(data: pd.DataFrame, bankroll: float, threshold: float):
         st.info("Ningún mercado en verde en esta ventana.")
         return
 
+    selected = st.session_state["selected_parlay_idx"]
     picks = []
     now = datetime.now(timezone.utc)
     for i, saved in enumerate(results):
         if saved["kickoff"] <= now:
+            selected.discard(i)
             continue
         current = evaluate(
             saved["market"], saved["pick"], saved["prob_model"], saved["odds"], bankroll
         )
         r = {**saved, **current}
-        with st.container(border=True):
-            st.markdown(f"**🟢 {r['match']}**")
-            st.caption(f"📅 {local_kickoff(r['kickoff'])} (México)")
-            st.markdown(
-                f"**{r['market']}: {r['pick']}** @ {r['odds']:.2f}  \n"
-                f"Modelo **{r['prob_model']:.1%}** | Edge {r['edge']:+.1%} | EV {r['ev']:+.1%}  \n"
-                f"Stake sugerido (25% Kelly) **{r['stake']:.2f}**"
-            )
-        if st.checkbox(
-            "Seleccionar para Parlay",
-            key=f"chk_{i}_{r['match']}_{r['market']}_{r['pick']}",
-        ):
+        is_selected = i in selected
+        market = f"{r['market']}: {r['pick']}"
+        if is_selected:
             picks.append(r)
+            label = (
+                f"✅ SELECCIONADO | {r['match']} | {market} (@{r['odds']:.2f}) — "
+                f"Prob: {r['prob_model'] * 100:.1f}%"
+            )
+        else:
+            light = "🟢" if r["prob_model"] >= threshold else "⚪"
+            label = (
+                f"{light} {r['match']} | {market} (@{r['odds']:.2f}) — "
+                f"Prob: {r['prob_model'] * 100:.1f}% | Edge: {r['edge'] * 100:+.1f}%"
+            )
+        st.caption(f"📅 {local_kickoff(r['kickoff'])} (México) · Stake {r['stake']:.2f}")
+        if st.button(
+            label,
+            key=f"pick_btn_{i}",
+            type="primary" if is_selected else "secondary",
+            use_container_width=True,
+        ):
+            selected ^= {i}
+            st.rerun()
 
     st.caption(
         "Goles y Doble Oportunidad con mediana de casas EU, sin ajuste de bajas. "
@@ -725,7 +738,9 @@ def render_match(data: pd.DataFrame, bankroll: float, threshold: float):
             )
             if st.checkbox("Añadir a combinada", key=f"parlay_{entry_key}"):
                 parlay.append((r["market"], r["pick"], r["prob_model"], r["odds"]))
-            if st.button("Guardar en Bitácora", key=f"log_{entry_key}"):
+            if st.button(
+                "Guardar en Bitácora", key=f"log_{entry_key}", use_container_width=True
+            ):
                 register(entry_key, home_team, away_team, referee, r)
 
     st.caption(
@@ -765,7 +780,9 @@ def render_log():
     pending = len(st.session_state["dirty"]) + len(st.session_state["removed"])
     if pending:
         st.warning(f"Cambios sin guardar: {pending}")
-    st.button("💾 Guardar Cambios", type="primary", on_click=sync_pending)
+    st.button(
+        "💾 Guardar Cambios", type="primary", on_click=sync_pending, use_container_width=True
+    )
 
     log = st.session_state["bitacora"]
     if log.empty:
@@ -804,6 +821,7 @@ def render_log():
         log.to_csv(index=False).encode("utf-8-sig"),
         file_name=f"bitacora_{date.today().isoformat()}.csv",
         mime="text/csv",
+        use_container_width=True,
     )
 
 
@@ -812,6 +830,7 @@ st.session_state.setdefault("log_version", 0)
 st.session_state.setdefault("synced", False)
 st.session_state.setdefault("dirty", set())
 st.session_state.setdefault("removed", set())
+st.session_state.setdefault("selected_parlay_idx", set())
 
 st.title("⚽ Premier League Value")
 load_bitacora()
