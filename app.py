@@ -817,12 +817,26 @@ def render_auth():
             auth_form("signup", "Crear Perfil", create_profile)
 
 
+def mexico_now() -> str:
+    return datetime.now(MEXICO_TZ).strftime("%d/%m/%Y %H:%M")
+
+
 def render_user_bar():
+    st.session_state.setdefault("last_sync_time", mexico_now())
+    if st.session_state.pop("just_refreshed", False):
+        st.toast("✅ Estadísticas y calendarios actualizados")
     with st.container(border=True, key="card_user"):
         with st.container(key="row_user"):
             name, leave = st.columns(2, vertical_alignment="center")
             name.markdown(f"👤 Perfil: **{st.session_state['current_user']}**")
             leave.button("🚪 Salir", key="logout", width="stretch", on_click=log_out)
+        if st.button("🔄 Actualizar Datos", key="refresh", width="stretch"):
+            st.cache_data.clear()
+            st.session_state.pop("scan_results", None)
+            st.session_state["last_sync_time"] = mexico_now()
+            st.session_state["just_refreshed"] = True
+            st.rerun()
+        st.caption(f"🕒 Última actualización: {st.session_state['last_sync_time']} (CST)")
 
 
 def sync_pending():
