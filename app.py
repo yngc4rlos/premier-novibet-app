@@ -1,7 +1,11 @@
 import base64
+import hashlib
+import hmac
 import html
 import io
+import json
 import re
+import secrets
 import time
 import unicodedata
 from datetime import date, datetime, timedelta, timezone
@@ -17,7 +21,12 @@ from scipy.stats import nbinom, norm, poisson
 
 BASE_URL = "https://www.football-data.co.uk"
 FPL_URL = "https://fantasy.premierleague.com/api/bootstrap-static/"
-GITHUB_URL = "https://api.github.com/repos/{repo}/contents/bitacora.csv"
+GITHUB_URL = "https://api.github.com/repos/{repo}/contents/{path}"
+USERS_FILE = "usuarios.json"
+LEGACY_LOG = "bitacora.csv"
+OWNER_USER = "carlos"
+DEFAULT_BANKROLL = 1000.0
+MAX_ATTEMPTS, LOCK_SECONDS = 5, 300
 MEXICO_TZ = ZoneInfo("America/Monterrey")
 UK_TZ = ZoneInfo("Europe/London")
 SCAN_WINDOWS = {
@@ -170,7 +179,7 @@ CSS = """
 [class*="st-key-card_"]{background:#161b22;border:1px solid #30363d;border-radius:14px;
   box-shadow:0 2px 10px rgba(0,0,0,.35);padding:.75rem}
 [data-testid="stExpander"] details{background:#161b22;border:1px solid #30363d;border-radius:14px}
-.stButton button,.stDownloadButton button,[data-testid="stPopover"] button{width:100%;
+.stButton button,.stDownloadButton button,.stFormSubmitButton button,[data-testid="stPopover"] button{width:100%;
   min-height:2.75rem;border-radius:14px;background:#161b22;color:#e6edf3;border:1px solid #30363d}
 .stButton button[kind="primary"],[data-testid="stBaseButton-primary"]{background:#1f6f43;
   border-color:#3fb950;color:#fff}
@@ -562,10 +571,10 @@ def combine_logs(base: pd.DataFrame, new: pd.DataFrame) -> pd.DataFrame:
     return latest.loc[order].reset_index().reindex(columns=LOG_COLUMNS)
 
 
-def github_request(method: str, **kwargs) -> requests.Response:
+def github_request(method: str, path: str, **kwargs) -> requests.Response:
     return requests.request(
         method,
-        GITHUB_URL.format(repo=st.secrets["GITHUB_REPO"]),
+        GITHUB_URL.format(repo=st.secrets["GITHUB_REPO"], path=path),
         headers={
             "Authorization": f"token {st.secrets['GITHUB_TOKEN']}",
             "Accept": "application/vnd.github+json",
@@ -575,13 +584,35 @@ def github_request(method: str, **kwargs) -> requests.Response:
     )
 
 
-def read_bitacora_from_github():
-    response = github_request("GET")
+def read_github_file(path: str):
+    """Devuelve (contenido, sha); (None, None) si el archivo no existe."""
+    response = github_request("GET", path)
+    if response.status_code == 404:
+        return None, None
     response.raise_for_status()
     payload = response.json()
     if payload.get("encoding") != "base64":
         raise ValueError("Formato no soportado")
-    return parse_log(base64.b64decode(payload["content"])), payload["sha"]
+    return base64.b64decode(payload["content"]), payload["sha"]
+
+
+def write_github_file(path: str, content: bytes, sha) -> requests.Response:
+    body = {
+        "message": f"Actualizar {path}",
+        "content": base64.b64encode(content).decode("ascii"),
+    }
+    if sha:
+        body["sha"] = sha
+    return github_request("PUT", path, json=body)
+
+
+def log_path(user: str = "") -> str:
+    return f"bitacora_{user or st.session_state['current_user']}.csv"
+
+
+def read_bitacora_from_github():
+    raw, sha = read_github_file(log_path())
+    return (empty_log() if raw is None else parse_log(raw)), sha
 
 
 def github_error(error: Exception) -> str:
@@ -590,8 +621,8 @@ def github_error(error: Exception) -> str:
     if isinstance(error, requests.RequestException):
         return "No hubo conexión con GitHub."
     if isinstance(error, (KeyError, FileNotFoundError)):
-        return "Faltan GITHUB_TOKEN, GITHUB_REPO o columnas en bitacora.csv."
-    return "bitacora.csv tiene un formato no válido."
+        return "Faltan GITHUB_TOKEN, GITHUB_REPO o columnas en el archivo."
+    return "El archivo de GitHub tiene un formato no válido."
 
 
 def load_bitacora():
@@ -615,15 +646,8 @@ def save_bitacora_to_github(df: pd.DataFrame) -> bool:
             merged = combine_logs(remote, df)
             merged = merged[~merged["ID"].isin(removed)].reset_index(drop=True)
             content = merged.to_csv(index=False).encode("utf-8-sig")
-            response = github_request(
-                "PUT",
-                json={
-                    "message": "Actualizar bitacora.csv",
-                    "content": base64.b64encode(content).decode("ascii"),
-                    "sha": sha,
-                },
-            )
-            if response.status_code != 409:
+            response = write_github_file(log_path(), content, sha)
+            if response.status_code not in (409, 422):
                 break
         response.raise_for_status()
     except (requests.RequestException, KeyError, FileNotFoundError, ValueError) as error:
@@ -637,6 +661,168 @@ def save_bitacora_to_github(df: pd.DataFrame) -> bool:
     st.session_state["log_version"] += 1
     st.toast("✅ Guardado en GitHub")
     return True
+
+
+def read_users():
+    raw, sha = read_github_file(USERS_FILE)
+    users = {} if raw is None else json.loads(raw.decode("utf-8-sig"))
+    if not isinstance(users, dict):
+        raise ValueError("usuarios.json no válido")
+    return users, sha
+
+
+def update_users(change) -> bool:
+    """Aplica change(users) sobre la versión más reciente; False si change la rechaza."""
+    for _ in range(3):
+        users, sha = read_users()
+        if change(users) is False:
+            return False
+        content = json.dumps(users, ensure_ascii=False, indent=2).encode("utf-8")
+        response = write_github_file(USERS_FILE, content, sha)
+        if response.status_code not in (409, 422):
+            break
+    response.raise_for_status()
+    return True
+
+
+def hash_pin(pin: str, salt: str) -> str:
+    return hashlib.sha256(f"{salt}:{pin}".encode("utf-8")).hexdigest()
+
+
+def ensure_user_log(user: str):
+    """Crea bitacora_{usuario}.csv si falta; el dueño hereda bitacora.csv."""
+    if read_github_file(log_path(user))[0] is not None:
+        return
+    log = empty_log()
+    if user == OWNER_USER:
+        legacy, _ = read_github_file(LEGACY_LOG)
+        if legacy is not None:
+            log = parse_log(legacy)
+    content = log.to_csv(index=False).encode("utf-8-sig")
+    response = write_github_file(log_path(user), content, None)
+    if response.status_code != 422:  # 422: ya lo creó otra sesión
+        response.raise_for_status()
+
+
+def start_session(user: str, bankroll: float):
+    st.session_state.clear()
+    st.session_state["current_user"] = user
+    st.session_state["saved_bankroll"] = float(bankroll)
+
+
+def create_profile(user: str, pin: str):
+    """Devuelve un mensaje de error, o None si la sesión quedó iniciada."""
+    if not re.fullmatch(r"[a-z0-9]{3,20}", user):
+        return "Usuario: de 3 a 20 letras o números, sin espacios ni acentos."
+    if not re.fullmatch(r"[0-9]{4}", pin):
+        return "El PIN debe tener exactamente 4 dígitos."
+    salt = secrets.token_hex(16)
+    record = {"salt": salt, "pin": hash_pin(pin, salt), "bankroll": DEFAULT_BANKROLL}
+
+    def add(users: dict):
+        if user in users:
+            return False
+        users[user] = record
+
+    try:
+        if user in read_users()[0]:
+            return "Ese usuario ya existe."
+        ensure_user_log(user)
+        if not update_users(add):
+            return "Ese usuario ya existe."
+    except (requests.RequestException, KeyError, FileNotFoundError, ValueError) as error:
+        return github_error(error)
+    start_session(user, DEFAULT_BANKROLL)
+
+
+@st.cache_resource
+def failed_logins() -> dict:
+    return {}
+
+
+def log_in(user: str, pin: str):
+    """Devuelve un mensaje de error, o None si la sesión quedó iniciada."""
+    attempts = failed_logins()
+    count, since = attempts.get(user, (0, 0.0))
+    if count >= MAX_ATTEMPTS:
+        if time.time() - since < LOCK_SECONDS:
+            return "Demasiados intentos. Espera 5 minutos."
+        count = 0
+    try:
+        record = read_users()[0].get(user)
+        valid = record is not None and hmac.compare_digest(
+            hash_pin(pin, record["salt"]), record["pin"]
+        )
+        if not valid:
+            attempts[user] = (count + 1, time.time())
+            return "Usuario o PIN incorrectos."
+        ensure_user_log(user)
+    except (requests.RequestException, KeyError, FileNotFoundError, ValueError) as error:
+        return github_error(error)
+    attempts.pop(user, None)
+    start_session(user, record.get("bankroll", DEFAULT_BANKROLL))
+
+
+def save_bankroll():
+    user, value = st.session_state["current_user"], float(st.session_state["bankroll"])
+
+    def change(users: dict):
+        if user not in users:
+            return False
+        users[user]["bankroll"] = value
+
+    try:
+        saved = update_users(change)
+    except (requests.RequestException, KeyError, FileNotFoundError, ValueError) as error:
+        st.error(f"No se guardó el bankroll. {github_error(error)}")
+        return
+    if saved:
+        st.session_state["saved_bankroll"] = value
+        st.toast("✅ Bankroll guardado")
+    else:
+        st.error("No se guardó el bankroll: tu perfil ya no existe.")
+
+
+def log_out():
+    pending = st.session_state["dirty"] or st.session_state["removed"]
+    if pending and not st.session_state.get("force_logout"):
+        sync_pending()
+        if st.session_state["dirty"] or st.session_state["removed"]:
+            st.session_state["force_logout"] = True
+            st.warning("Hay cambios sin guardar. Toca Salir otra vez para descartarlos.")
+            return
+    st.session_state.clear()
+
+
+def auth_form(key: str, label: str, action):
+    with st.form(key, border=False):
+        user = st.text_input("Usuario", max_chars=20, key=f"{key}_user")
+        pin = st.text_input("PIN (4 dígitos)", type="password", max_chars=4, key=f"{key}_pin")
+        sent = st.form_submit_button(label, type="primary", width="stretch")
+    if sent:
+        error = action(user.strip().lower(), pin)
+        if error:
+            st.error(error)
+        else:
+            st.rerun()
+
+
+def render_auth():
+    with st.container(border=True, key="card_auth"):
+        st.subheader("⚽ Cazador de Cuota Mínima")
+        login_tab, signup_tab = st.tabs(["🔑 Iniciar Sesión", "📝 Crear Perfil"])
+        with login_tab:
+            auth_form("login", "Entrar", log_in)
+        with signup_tab:
+            auth_form("signup", "Crear Perfil", create_profile)
+
+
+def render_user_bar():
+    with st.container(border=True, key="card_user"):
+        with st.container(key="row_user"):
+            name, leave = st.columns(2, vertical_alignment="center")
+            name.markdown(f"👤 Perfil: **{st.session_state['current_user']}**")
+            leave.button("🚪 Salir", key="logout", width="stretch", on_click=log_out)
 
 
 def sync_pending():
@@ -2163,7 +2349,7 @@ def render_log():
             st.download_button(
                 "Descargar Respaldo (.csv)",
                 log.to_csv(index=False).encode("utf-8-sig"),
-                file_name=f"bitacora_{date.today().isoformat()}.csv",
+                file_name=f"bitacora_{st.session_state['current_user']}_{date.today().isoformat()}.csv",
                 mime="text/csv",
                 width="stretch",
             )
@@ -2209,6 +2395,10 @@ def render_log():
         confirm_dialog()
 
 
+if st.session_state.get("current_user") is None:
+    render_auth()
+    st.stop()
+
 st.session_state.setdefault("bitacora", empty_log())
 st.session_state.setdefault("log_version", 0)
 st.session_state.setdefault("synced", False)
@@ -2216,6 +2406,7 @@ st.session_state.setdefault("dirty", set())
 st.session_state.setdefault("removed", set())
 st.session_state.setdefault("slip", {})
 st.session_state.setdefault("selected", {})
+render_user_bar()
 
 sport_label = st.segmented_control(
     "Deporte", ["⚽ Premier", "🏀 NBA", "🏈 NFL"], default="⚽ Premier", key="sport",
@@ -2260,7 +2451,10 @@ elif data is not None:
     render_calendar(sport, pl_calendar(data), teams)
 
 with st.expander("⚙️ Bankroll y filtros"):
-    bankroll = st.number_input("Bankroll", min_value=0.0, value=1000.0, step=100.0, key="bankroll")
+    st.session_state.setdefault("bankroll", st.session_state["saved_bankroll"])
+    bankroll = st.number_input(
+        "Bankroll", min_value=0.0, step=100.0, key="bankroll", on_change=save_bankroll
+    )
     threshold = st.slider("Prob. alta (%)", 50, 80, 60, key="threshold") / 100
 
 names = ["📊 Análisis"] + (["🔎 Escáner"] if sport == SOCCER else []) + ["🎟️ Parlay", "📒 Bitácora"]
