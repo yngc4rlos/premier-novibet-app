@@ -1,7 +1,8 @@
-streamlit>=1.40
+streamlit>=1.50
 pandas>=2.2
 numpy>=1.26
 scipy>=1.11
 requests>=2.31
 lxml
 html5lib
+plotly
