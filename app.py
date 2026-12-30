@@ -304,6 +304,7 @@ def scan(data: pd.DataFrame, bankroll: float, threshold: float, window: timedelt
                     {
                         "home": home,
                         "away": away,
+                        "match": f"{home} vs {away}",
                         "kickoff": kickoff,
                         "lam_h": lam_h,
                         "lam_a": lam_a,
@@ -480,7 +481,7 @@ def parlay_builder(picks: list, bankroll: float):
 
         matches = {}
         for p in picks:
-            matches.setdefault(f"{p['home']} vs {p['away']}", []).append(p)
+            matches.setdefault(p["match"], []).append(p)
 
         probability, correlated = 1.0, []
         for name, group in matches.items():
@@ -495,7 +496,7 @@ def parlay_builder(picks: list, bankroll: float):
 
         for p in picks:
             st.markdown(
-                f"- {p['home']} vs {p['away']}: {p['market']} {p['pick']} "
+                f"- {p['match']}: {p['market']} {p['pick']} "
                 f"@ {p['odds']:.2f} ({p['prob_model']:.1%})"
             )
 
@@ -528,9 +529,7 @@ def parlay_builder(picks: list, bankroll: float):
         st.metric("Stake sugerido (25% Kelly)", f"{r['stake']:.2f}")
 
         if st.button("💾 Guardar Parlay en Bitácora", type="primary"):
-            r["pick"] = " + ".join(
-                f"{p['home']} vs {p['away']}: {p['market']} {p['pick']}" for p in picks
-            )
+            r["pick"] = " + ".join(f"{p['match']}: {p['market']} {p['pick']}" for p in picks)
             register(f"parlay_{ids}", " + ".join(matches), "", "", r)
 
 
@@ -538,30 +537,43 @@ def render_scanner(data: pd.DataFrame, bankroll: float, threshold: float):
     window_label = st.selectbox("Ventana de tiempo", list(SCAN_WINDOWS), index=0)
 
     if st.button("🔎 Escanear Jornada", type="primary"):
-        st.session_state["scan"] = not st.session_state.get("scan", False)
+        found, error = scan(data, bankroll, threshold, SCAN_WINDOWS[window_label])
+        st.session_state["scan_results"] = found
+        st.session_state["scan_error"] = error
+        for key in [k for k in st.session_state if str(k).startswith("chk_")]:
+            del st.session_state[key]
 
-    if not st.session_state.get("scan"):
+    results = st.session_state.get("scan_results")
+    if results is None:
         return
-
-    found, error = scan(data, bankroll, threshold, SCAN_WINDOWS[window_label])
-    if error:
-        st.caption(error)
+    if st.session_state.get("scan_error"):
+        st.caption(st.session_state["scan_error"])
         return
-    if not found:
+    if not results:
         st.info("Ningún mercado en verde en esta ventana.")
         return
 
     picks = []
-    for r in found:
+    now = datetime.now(timezone.utc)
+    for i, saved in enumerate(results):
+        if saved["kickoff"] <= now:
+            continue
+        current = evaluate(
+            saved["market"], saved["pick"], saved["prob_model"], saved["odds"], bankroll
+        )
+        r = {**saved, **current}
         with st.container(border=True):
-            st.markdown(f"**🟢 {r['home']} vs {r['away']}**")
+            st.markdown(f"**🟢 {r['match']}**")
             st.caption(f"📅 {local_kickoff(r['kickoff'])} (México)")
             st.markdown(
                 f"**{r['market']}: {r['pick']}** @ {r['odds']:.2f}  \n"
                 f"Modelo **{r['prob_model']:.1%}** | Edge {r['edge']:+.1%} | EV {r['ev']:+.1%}  \n"
                 f"Stake sugerido (25% Kelly) **{r['stake']:.2f}**"
             )
-        if st.checkbox("Seleccionar para Parlay", key=f"scan_{r['key']}"):
+        if st.checkbox(
+            "Seleccionar para Parlay",
+            key=f"chk_{i}_{r['match']}_{r['market']}_{r['pick']}",
+        ):
             picks.append(r)
 
     st.caption(
