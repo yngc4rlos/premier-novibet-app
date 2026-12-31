@@ -2698,8 +2698,69 @@ with st.expander("⚙️ Bankroll y filtros"):
     )
     threshold = st.slider("Prob. alta (%)", 50, 80, 60, key="threshold") / 100
 
-names = ["📊 Análisis"] + (["🔎 Escáner"] if sport == SOCCER else []) + ["🎟️ Parlay", "📒 Bitácora"]
+# ===== Escáner para Premier, NBA y NFL =====
+def us_scan(sport: str, data: pd.DataFrame, games: list, threshold: float) -> list:
+    stats_of, picks_of = (
+        (nba_stats, nba_team_picks) if sport == NBA else (nfl_stats, nfl_team_picks)
+    )
+    now = datetime.now(timezone.utc)
+    best = {}
+    for home, away, _, kickoff in games:
+        if kickoff and kickoff <= now:
+            continue
+        stats = stats_of(data, home, away)
+        if stats is None:
+            continue
+        match = {
+            "home": home, "away": away, "match": f"{home} vs {away}",
+            "referee": "", "kickoff": kickoff,
+        }
+        for pick in picks_of(match, stats):
+            if threshold <= pick["prob_model"] <= SCAN_MAX_PROB:
+                side = re.sub(r"[+-]?\d+(\.\d+)?$", "", pick["pick"]).strip()
+                # picks_of ya viene ordenado: se queda la línea más probable de cada lado
+                best.setdefault((match["match"], pick["market"], side), pick)
+    return by_probability(list(best.values()))
+
+
+def render_us_scanner(sport: str, data: pd.DataFrame, games: list, threshold: float,
+                      bankroll: float):
+    chosen = st.session_state["selected"].get(sport)
+    scope = st.radio(
+        "Alcance", ["Toda la jornada", "Partido seleccionado"],
+        horizontal=True, key=f"us_scope_{sport}",
+    )
+    if scope == "Partido seleccionado":
+        if chosen is None:
+            st.info("👆 Toca un partido del calendario.")
+            return
+        games = [(chosen["home_team"], chosen["away_team"], "", chosen["kickoff"])]
+    state = f"us_scan_{sport}"
+    signature = (scope, threshold, tuple((g[0], g[1]) for g in games))
+    if st.button("🔎 Escanear", key=f"us_go_{sport}", type="primary", width="stretch"):
+        st.session_state[state] = (signature, us_scan(sport, data, games, threshold))
+    saved = st.session_state.get(state)
+    if saved is None or saved[0] != signature:
+        return
+    now = datetime.now(timezone.utc)
+    results = [p for p in saved[1] if not p["kickoff"] or p["kickoff"] > now][:SCAN_LIMIT]
+    if not results:
+        st.info("Sin mercados sobre la probabilidad mínima o faltan juegos en la muestra.")
+        return
+    refresh_slip(results)
+    st.caption("Ordenado por probabilidad. Escribe la cuota en 💰 para ver el EV.")
+    for pick in results:
+        if pick["kickoff"]:
+            st.caption(f"📅 {local_kickoff(pick['kickoff'])} (México)")
+        market_card(pick, "usscan", threshold, bankroll, show_match=True)
+
+
+names = ["📊 Análisis", "🔎 Escáner", "🎟️ Parlay", "📒 Bitácora"]
 tabs = dict(zip(names, st.tabs(names)))
+
+if sport != SOCCER and data is not None:
+    with tabs["🔎 Escáner"]:
+        render_us_scanner(sport, data, games, threshold, bankroll)
 
 with tabs["📊 Análisis"]:
     chosen = st.session_state["selected"].get(sport)
