@@ -16,5 +16,11 @@
     "pin": "c55ef18a69ad87693cdf07d92f5a70fa892678865f3a9b258d0d5aba402a5620",
     "bankroll": 1000.0,
     "last_active": "2026-12-31T08:50:00+00:00"
+  },
+  "testnoadmin": {
+    "salt": "181088479db3b3f7662d73867bf6cc53",
+    "pin": "dc1bfabd9996c35c5de4ee65f278f7eff615a55855790a92971b586fe19884f9",
+    "bankroll": 1000.0,
+    "last_active": "2026-12-31T08:51:29+00:00"
   }
 }
