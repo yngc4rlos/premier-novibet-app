@@ -8,5 +8,10 @@
     "salt": "b4aee56a2758fe4cf31a705cf97240f6",
     "pin": "07f603774c0f53c688828a6df5b8f6f07b6faa2903add8aaab898c7332c01612",
     "bankroll": 1000.0
+  },
+  "eloy2": {
+    "salt": "182d12ecc823332972c467337b06c958",
+    "pin": "c55ef18a69ad87693cdf07d92f5a70fa892678865f3a9b258d0d5aba402a5620",
+    "bankroll": 1000.0
   }
 }
