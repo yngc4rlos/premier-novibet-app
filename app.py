@@ -2537,7 +2537,105 @@ def render_log():
     if st.session_state.get("confirm_action"):
         confirm_dialog()
 
+# ===== Jugadores desplegados por equipo =====
+_show_cards = show_cards
+_nba_squad = render_nba_squad
+_nfl_squad = render_nfl_squad
 
+def team_title(team: str, side: str):
+    st.markdown(
+        f'<div class="player"><img src="{team_logo(team)}" alt="" '
+        'style="object-fit:contain;border-radius:0;background:none;border:0">'
+        f'<div><div class="mk">{side}</div><div class="pk">{html.escape(team)}</div></div></div>',
+        unsafe_allow_html=True,
+    )
+
+def quick_player(urls: tuple, name: str, stats: str, picks: list, threshold: float):
+    with st.container(border=True, key=f"card_quick_{picks[0]['key']}"):
+        st.markdown(player_header(urls, name, stats), unsafe_allow_html=True)
+        for pick in picks:
+            selected = pick["key"] in st.session_state["slip"]
+            light = "🟢" if pick["prob_model"] >= threshold else "🟡"
+            detail = pick["pick"].split(name)[-1].strip()
+            st.button(
+                f"{'✅' if selected else '➕'} {light} {pick['market']} {detail} · "
+                f"{pick['prob_model']:.0%} · mín @{pick['min_odds']:.2f}",
+                key=f"quick_{pick['key']}",
+                type="primary" if selected else "secondary",
+                width="stretch",
+                on_click=toggle_pick,
+                args=(pick,),
+            )
+
+def show_cards(picks: list, prefix: str, threshold: float, bankroll: float):
+    if prefix != "pl" or not picks or any(p["kind"] != "player" for p in picks):
+        _show_cards(picks, prefix, threshold, bankroll)
+        return
+    squad = load_fpl()
+    info = {f"{p['web_name']} ({p['team_name']})": p for _, p in squad.iterrows()}
+    for side, team in (("Local", picks[0]["home"]), ("Visita", picks[0]["away"])):
+        team_title(team, side)
+        top = by_probability([p for p in picks if p["pick"].endswith(f"({team})")])[:6]
+        if not top:
+            st.caption("Sin jugadores con muestra suficiente.")
+        for pick in top:
+            player = info.get(pick["pick"])
+            stats = ""
+            if player is not None:
+                stats = (
+                    f"{player['goals_scored']:.0f} goles · {player['assists']:.0f} asist · "
+                    f"{player['minutes']:.0f} min"
+                )
+            quick_player(pick.get("photo_urls", ()), pick["pick"], stats, [pick], threshold)
+
+
+def render_nba_squad(games: pd.DataFrame, match: dict, stats, bankroll: float,
+                     threshold: float):
+    home, away = match["home"], match["away"]
+    players = bref_players_or_none()
+    if players is None:
+        try:
+            players = load_espn_players(home, away, datetime.now(MEXICO_TZ).date())
+        except (requests.RequestException, KeyError, IndexError, ValueError) as error:
+            st.warning(f"No se pudieron cargar los jugadores NBA: {error}")
+            return
+    for index, (side, team) in enumerate((("Local", home), ("Visita", away))):
+        team_title(team, side)
+        squad = players[
+            (players["Team"] == NBA_CODES[team])
+            & (players["G"] >= NBA_PLAYER_MIN_GAMES)
+            & (players["MP"] >= NBA_PLAYER_MIN_MINUTES)
+        ].sort_values("PTS", ascending=False).head(4)
+        if squad.empty:
+            st.caption("Sin datos de jugadores.")
+            continue
+        factor = 1.0
+        if stats:
+            scored = pd.concat(
+                [
+                    games.loc[games["HomeTeam"] == team, "HomeScore"],
+                    games.loc[games["AwayTeam"] == team, "AwayScore"],
+                ]
+            ).mean()
+            if scored > 0:
+                factor = float(np.clip(stats["points"][index] / scored, 0.9, 1.1))
+        for _, player in squad.iterrows():
+            name = player["Player"]
+            urls = nba_photo_urls(team, name)
+            options = [{**p, "photo_urls": urls} for p in nba_player_picks(match, player, factor)]
+            refresh_slip(options)
+            best = []
+            for market in NBA_PROPS:
+                overs = [p for p in options if p["market"] == market and p["bounds"][1] == np.inf]
+                if not overs:
+                    continue
+                strong = [p for p in overs if p["prob_model"] >= threshold]
+                best.append(
+                    max(strong, key=lambda p: p["bounds"][0]) if strong
+                    else max(overs, key=lambda p: p["prob_model"])
+                )
+            if best:
+                averages = (
 if st.session_state.get("current_user") is None:
     render_auth()
     st.stop()
