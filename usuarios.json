@@ -22,5 +22,11 @@
     "pin": "dc1bfabd9996c35c5de4ee65f278f7eff615a55855790a92971b586fe19884f9",
     "bankroll": 1000.0,
     "last_active": "2026-12-31T09:01:32+00:00"
+  },
+  "lalomora98": {
+    "salt": "3cfc74fa64373ea2192544854acacb38",
+    "pin": "eca13afa06ab470b5e563d63e28303ddb999018a4952ff5028a8c94374cfcdeb",
+    "bankroll": 1000.0,
+    "last_active": "2026-12-31T15:53:43+00:00"
   }
 }
