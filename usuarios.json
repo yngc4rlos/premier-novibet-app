@@ -28,5 +28,11 @@
     "pin": "eca13afa06ab470b5e563d63e28303ddb999018a4952ff5028a8c94374cfcdeb",
     "bankroll": 1000.0,
     "last_active": "2026-12-31T15:53:48+00:00"
+  },
+  "jcz011": {
+    "salt": "ab7aeebe510202bd7022a54ed397f7c4",
+    "pin": "e898df33d2e5635cb16d37c00182b4c5aa6c4e14b1781d630c6df59f13b7bf08",
+    "bankroll": 1000.0,
+    "last_active": "2026-12-31T17:50:09+00:00"
   }
 }
