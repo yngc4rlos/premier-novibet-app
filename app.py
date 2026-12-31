@@ -326,6 +326,127 @@ DRAFTEA_CSS = """
 """
 st.markdown(DRAFTEA_CSS.replace("__V__", APP_VERSION), unsafe_allow_html=True)
 st.markdown(CSS, unsafe_allow_html=True)
+APP_VERSION = "0.2.0"
+
+
+def _americana_activa():
+    return st.session_state.get("fmt_cuota") == "Americana"
+
+
+def _a_americana(d):
+    if d <= 1:
+        return f"@{d:.2f}"
+    if d >= 2:
+        return f"+{int(np.ceil((d - 1) * 100 - 1e-9))}"
+    return f"-{int(np.floor(100 / (d - 1) + 1e-9))}"
+
+
+def _a_decimal(a):
+    if a is None or abs(a) < 100:
+        return None
+    d = 1 + (a / 100 if a > 0 else 100 / -a)
+    return d if d >= 1.01 else None
+
+
+def _convertir(texto):
+    if not _americana_activa() or not isinstance(texto, str):
+        return texto
+    return re.sub(r"@(\d+\.\d{2})", lambda m: _a_americana(float(m[1])), texto)
+
+
+def _guardar_americana(key, am):
+    cuotas = st.session_state.setdefault("cuotas", {})
+    d = _a_decimal(st.session_state.get(am))
+    if d is None:
+        cuotas.pop(key, None)
+        st.session_state.pop(key, None)
+    else:
+        cuotas[key] = st.session_state[key] = d
+
+
+def _formatear_boletos():
+    global ticket_html
+    original = ticket_html
+
+    def ticket_html(row):
+        salida = original(row)
+        if _americana_activa():
+            salida = salida.replace(f"@{row['Cuota']:.2f}", _a_americana(row["Cuota"]), 1)
+        return salida
+
+
+class _StCuotas:
+    def __init__(self, real):
+        self._st = real
+
+    def __getattr__(self, name):
+        return getattr(self._st, name)
+
+    def markdown(self, body, *args, **kwargs):
+        return self._st.markdown(_convertir(body), *args, **kwargs)
+
+    def caption(self, body, *args, **kwargs):
+        return self._st.caption(_convertir(body), *args, **kwargs)
+
+    def metric(self, label, value, *args, **kwargs):
+        return self._st.metric(label, _convertir(value), *args, **kwargs)
+
+    def plotly_chart(self, figure, *args, **kwargs):
+        for trace in figure.data:
+            if trace.text is not None:
+                trace.text = [_convertir(t) for t in trace.text]
+        return self._st.plotly_chart(figure, *args, **kwargs)
+
+    def expander(self, label, *args, **kwargs):
+        if label == "📂 Respaldo":
+            _formatear_boletos()
+        return self._st.expander(label, *args, **kwargs)
+
+    def number_input(self, label, *args, **kwargs):
+        key = kwargs.get("key") or ""
+        if not key.startswith(("odds_", "slip_odds_")):
+            return self._st.number_input(label, *args, **kwargs)
+        estado = self._st.session_state
+        cuotas = estado.setdefault("cuotas", {})
+        if not _americana_activa():
+            if key not in estado and key in cuotas:
+                estado[key] = cuotas[key]
+            d = self._st.number_input(label, *args, **kwargs)
+            if d is None:
+                cuotas.pop(key, None)
+            else:
+                cuotas[key] = d
+            return d
+        am = f"am_{key}"
+        if am not in estado and key in cuotas:
+            estado[am] = int(_a_americana(cuotas[key]))
+        a = self._st.number_input(
+            f"{label} (americana)", value=None, step=1, format="%d", key=am,
+            on_change=_guardar_americana, args=(key, am),
+        )
+        d = _a_decimal(a)
+        if d is None:
+            if a is not None:
+                self._st.caption("Usa +100 o más, o entre -10000 y -100.")
+            return None
+        cuotas[key] = estado[key] = d
+        return d
+
+
+st = _StCuotas(st)
+st.markdown(
+    """<style>
+.appbar{display:none!important}
+.block-container::before{content:"⚽ Cazador de Cuota · v__V__"!important;display:block;
+  text-align:center;font-weight:800}
+.block-container::after{content:"v__V__"!important;display:block;text-align:center;
+  color:#64748B;font-size:.75rem}
+</style>""".replace("__V__", APP_VERSION),
+    unsafe_allow_html=True,
+)
+st.segmented_control(
+    "Formato de cuota", ["Decimal", "Americana"], default="Decimal", key="fmt_cuota"
+)
 def season_code(today: date) -> str:
     start = today.year if today.month >= 8 else today.year - 1
     return f"{start % 100:02d}{(start + 1) % 100:02d}"
