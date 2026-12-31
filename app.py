@@ -2764,6 +2764,148 @@ def render_nba_squad(games: pd.DataFrame, match: dict, stats, bankroll: float,
                     f"{player['AST']:.1f} ast"
                 )
                 quick_player(urls, name, averages, best, threshold)
+# ===== Saudi Pro League (modo básico, ESPN) =====
+KSA = "🇸🇦 Saudi"
+KSA_URL = "https://site.api.espn.com/apis/site/v2/sports/soccer/ksa.1/scoreboard"
+_joint_base = joint_probability
+
+
+def joint_probability(legs: list, lam_h: float, lam_a: float) -> float:
+    # "Resultado" equivale a dos dobles oportunidades a la vez
+    nuevas = []
+    for market, pick, prob in legs:
+        if market != "Resultado":
+            nuevas.append((market, pick, prob))
+            continue
+        pares = {"Local": ("1X", "12"), "Empate": ("1X", "X2"), "Visita": ("X2", "12")}
+        nuevas += [("Doble Oportunidad", p, prob) for p in pares[pick.split(":")[0]]]
+    return _joint_base(nuevas, lam_h, lam_a)
+
+
+@st.cache_data(ttl=3600, show_spinner="Cargando Saudi Pro League...")
+def load_ksa(today: date) -> pd.DataFrame:
+    rows = []
+    start = date(today.year if today.month >= 8 else today.year - 1, 8, 1)
+    while start <= today + timedelta(days=21):
+        following = (start.replace(day=28) + timedelta(days=4)).replace(day=1)
+        end = following - timedelta(days=1)
+        response = requests.get(
+            KSA_URL,
+            params={"dates": f"{start:%Y%m%d}-{end:%Y%m%d}", "limit": 200},
+            headers={"User-Agent": "Mozilla/5.0"},
+            timeout=30,
+        )
+        response.raise_for_status()
+        for event in response.json().get("events", []):
+            try:
+                sides = {c["homeAway"]: c for c in event["competitions"][0]["competitors"]}
+                status = event["status"]["type"]
+                done = bool(status.get("completed"))
+                rows.append(
+                    {
+                        "id": event["id"],
+                        "Date": datetime.fromisoformat(event["date"].replace("Z", "+00:00")),
+                        "HomeTeam": sides["home"]["team"]["displayName"],
+                        "AwayTeam": sides["away"]["team"]["displayName"],
+                        "FTHG": float(sides["home"]["score"]) if done else np.nan,
+                        "FTAG": float(sides["away"]["score"]) if done else np.nan,
+                        "state": status.get("state"),
+                    }
+                )
+            except (KeyError, IndexError, TypeError, ValueError):
+                continue
+        start = following
+    if not rows:
+        raise ValueError("ESPN sin partidos")
+    return pd.DataFrame(rows).drop_duplicates("id").sort_values("Date")
+
+
+def ksa_picks(match: dict, lam_h: float, lam_a: float) -> list:
+    match = {**match, "lam_h": lam_h, "lam_a": lam_a}
+    matrix = score_matrix(lam_h, lam_a)
+    options = [
+        ("Resultado", f"Local: {match['home']}", np.tril(matrix, -1).sum()),
+        ("Resultado", "Empate", np.trace(matrix)),
+        ("Resultado", f"Visita: {match['away']}", np.triu(matrix, 1).sum()),
+    ]
+    options += [("Doble Oportunidad", k, v) for k, v in double_chance(lam_h, lam_a).items()]
+    both = btts_probability(lam_h, lam_a)
+    options += [("Ambos Anotan", "Sí", both), ("Ambos Anotan", "No", 1 - both)]
+    for line in GOAL_LINES:
+        over = over_probability(lam_h + lam_a, line)
+        options += [("Goles", f"Más de {line}", over), ("Goles", f"Menos de {line}", 1 - over)]
+    picks = []
+    for market, pick, prob in options:
+        if MIN_PROB <= prob <= MAX_PROB:
+            p = make_pick(match, market, pick, prob)
+            p["key"] = f"KSA_{p['key']}"
+            picks.append(p)
+    return by_probability(picks)
+
+
+def render_saudi():
+    load_bitacora()
+    with st.expander("⚙️ Bankroll y filtros"):
+        st.session_state.setdefault("bankroll", st.session_state["saved_bankroll"])
+        bankroll = st.number_input(
+            "Bankroll", min_value=0.0, step=100.0, key="bankroll", on_change=save_bankroll
+        )
+        threshold = st.slider("Prob. alta (%)", 50, 80, 60, key="threshold") / 100
+    analysis, parlay, log = st.tabs(["📊 Análisis", "🎟️ Parlay", "📒 Bitácora"])
+    with analysis:
+        try:
+            data = load_ksa(datetime.now(MEXICO_TZ).date())
+        except (requests.RequestException, KeyError, ValueError) as error:
+            st.error(f"No se pudo cargar la liga saudí: {error}")
+            data = None
+        if data is not None:
+            now = datetime.now(timezone.utc)
+            games = [g for _, g in data[data["state"] == "pre"].iterrows() if g["Date"] > now]
+            if not games:
+                st.info("Sin partidos próximos.")
+            else:
+                i = st.selectbox(
+                    "Partido", range(len(games)), key="ksa_game",
+                    format_func=lambda n: f"{local_kickoff(games[n]['Date'])} · "
+                    f"{games[n]['HomeTeam']} vs {games[n]['AwayTeam']}",
+                )
+                home, away = games[i]["HomeTeam"], games[i]["AwayTeam"]
+                played = data.dropna(subset=["FTHG", "FTAG"])
+                h = played[played["HomeTeam"] == home].tail(N_MATCHES)
+                a = played[played["AwayTeam"] == away].tail(N_MATCHES)
+                if min(len(h), len(a)) < 3:
+                    st.info("Muestra insuficiente (mínimo 3 juegos de local y visita).")
+                else:
+                    lam_h, lam_a = expected(h, a, played, "FTHG", "FTAG")
+                    match = {
+                        "home": home, "away": away, "match": f"{home} vs {away}",
+                        "referee": "", "kickoff": games[i]["Date"].to_pydatetime(),
+                    }
+                    st.caption(
+                        f"Goles esperados {lam_h:.2f} - {lam_a:.2f} · "
+                        f"Muestra {len(h)}/{len(a)} · Solo goles y resultado."
+                    )
+                    picks = ksa_picks(match, lam_h, lam_a)
+                    refresh_slip(picks)
+                    show_cards(picks, "ksa", threshold, bankroll)
+    with parlay:
+        parlay_builder(bankroll)
+    with log:
+        render_log()
+
+
+_user_bar = render_user_bar
+
+
+def render_user_bar():
+    _user_bar()
+    liga = st.segmented_control(
+        "Competición", ["Principal", KSA], default="Principal", key="liga",
+        label_visibility="collapsed",
+    )
+    if liga == KSA:
+        render_saudi()
+        st.stop()                
 if st.session_state.get("current_user") is None:
     render_auth()
     st.stop()
