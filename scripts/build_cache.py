@@ -1,147 +1,167 @@
-from __future__ import annotations
-
+"""Genera data/player_photos.json y data/injuries_cache.json; falla si algo viene mal."""
+import ast
 import json
 import os
-import re
-import unicodedata
+import sys
+import time
 from datetime import datetime, timezone
 from pathlib import Path
-from urllib.request import Request, urlopen
+
+import requests
 
 ROOT = Path(__file__).resolve().parents[1]
-DATA_DIR = ROOT / "data"
-PHOTOS_PATH = DATA_DIR / "player_photos.json"
-INJURIES_PATH = DATA_DIR / "injuries_cache.json"
-
-BASE_URL = "https://v3.football.api-sports.io"
-SEASON = int(os.getenv("API_FOOTBALL_SEASON", "2026"))
-
-LEAGUES = {
-    "eng.1": 39,   # Premier League
-    "esp.1": 140,  # LaLiga
-    "fra.1": 61,   # Ligue 1
-    "ger.1": 78,   # Bundesliga
-    "ita.1": 135,  # Serie A
-    "por.1": 94,   # Liga Portugal
-}
-
-TEAM_ALIASES = {
-    "espanol": "espanyol",
-    "ath-madrid": "atletico-madrid",
-    "man-united": "manchester-united",
-    "man-city": "manchester-city",
-}
+DATA = ROOT / "data"
+ESPN = "https://site.api.espn.com/apis/site/v2/sports/soccer"
+FPL = "https://fantasy.premierleague.com/api/bootstrap-static/"
+FPL_PHOTO = "https://resources.premierleague.com/premierleague/photos/players/110x140/p{}.png"
+ESPN_LEAGUES = ("esp.1", "fra.1", "ger.1", "ita.1", "por.1")
 
 
-def slugify(value: str) -> str:
-    norm = unicodedata.normalize("NFKD", value or "")
-    ascii_str = norm.encode("ascii", "ignore").decode("ascii").lower()
-    cleaned = re.sub(r"[^a-z0-9]+", "-", ascii_str).strip("-")
-    return TEAM_ALIASES.get(cleaned, cleaned)
+def app_dicts() -> dict:
+    """Lee los alias de app.py sin ejecutarlo."""
+    tree = ast.parse((ROOT / "app.py").read_text(encoding="utf-8"))
+    found = {
+        node.targets[0].id: ast.literal_eval(node.value)
+        for node in tree.body
+        if isinstance(node, ast.Assign) and isinstance(node.targets[0], ast.Name)
+        and node.targets[0].id in ("ESPN_ALIASES", "FPL_TEAMS")
+    }
+    if len(found) != 2:
+        raise RuntimeError("app.py no define ESPN_ALIASES y FPL_TEAMS")
+    return found
 
 
-def api_get(path: str, api_key: str) -> dict:
-    req = Request(
-        f"{BASE_URL}{path}",
-        headers={
-            "x-apisports-key": api_key,
-            "Accept": "application/json",
-        },
-    )
-    with urlopen(req, timeout=20) as resp:
-        return json.loads(resp.read().decode("utf-8"))
-
-
-def load_json(path: Path, default: dict) -> dict:
-    if not path.exists():
-        return default
-    try:
-        return json.loads(path.read_text(encoding="utf-8"))
-    except json.JSONDecodeError:
-        return default
-
-
-def main() -> None:
-    api_key = os.getenv("API_FOOTBALL_KEY", "").strip()
-    if not api_key:
-        raise RuntimeError("Falta API_FOOTBALL_KEY en el entorno.")
-
-    DATA_DIR.mkdir(parents=True, exist_ok=True)
-    now_iso = datetime.now(timezone.utc).isoformat()
-
-    photos_db = load_json(PHOTOS_PATH, {"updated_at": now_iso, "players": {}})
-    injuries_db = load_json(INJURIES_PATH, {"updated_at": now_iso, "leagues": {}})
-
-    for league_slug, league_id in LEAGUES.items():
-        injuries_db["leagues"].setdefault(league_slug, {"matches": {}, "teams": {}})
-
+def pedir(url: str, attempts: int = 3) -> dict:
+    for attempt in range(1, attempts + 1):
         try:
-            inj_payload = api_get(f"/injuries?league={league_id}&season={SEASON}", api_key)
-        except Exception as exc:
-            print(f"[WARN] {league_slug} ({league_id}) injuries: {exc}")
+            response = requests.get(url, headers={"User-Agent": "Mozilla/5.0"}, timeout=20)
+            if response.status_code == 429 or response.status_code >= 500:
+                raise requests.ConnectionError(f"HTTP {response.status_code}")
+            response.raise_for_status()
+            body = response.json()
+        except (requests.ConnectionError, requests.Timeout) as error:
+            if attempt == attempts:
+                raise RuntimeError(f"{url}: {error} tras {attempts} intentos") from error
+            time.sleep(5 * attempt)
             continue
+        if not isinstance(body, dict) or not body or body.get("errors"):
+            raise RuntimeError(f"{url}: respuesta vacía o con errores: {str(body)[:200]}")
+        return body
 
-        by_team: dict[str, list[dict]] = {}
-        for item in inj_payload.get("response", []):
-            player = item.get("player") or {}
-            team = item.get("team") or {}
-            fixture = item.get("fixture") or {}
 
-            p_name = player.get("name") or ""
-            p_id = player.get("id")
-            t_name = team.get("name") or ""
-            if not p_name or not t_name:
+def premier(aliases: dict) -> tuple:
+    body = pedir(FPL)
+    clubs = {t["id"]: aliases["FPL_TEAMS"].get(t["name"], t["name"]) for t in body["teams"]}
+    players = body["elements"]
+    if len(clubs) < 18 or len(players) < 200:
+        raise RuntimeError(f"FPL incompleto: {len(clubs)} clubes, {len(players)} jugadores")
+    photos, injuries = {}, {}
+    labels = {"i": "Lesionado", "d": "Duda", "s": "Suspendido"}
+    for p in players:
+        team, name = clubs[p["team"]], p["web_name"]
+        if p.get("code"):
+            photos.setdefault(team, {})[name] = FPL_PHOTO.format(p["code"])
+        if p.get("status") in labels:
+            injuries.setdefault(team, []).append(
+                {"name": name, "status": labels[p["status"]], "detail": p.get("news") or ""}
+            )
+    return photos, injuries, len(clubs), len(players)
+
+
+def espn(slug: str, aliases: dict) -> tuple:
+    body = pedir(f"{ESPN}/{slug}/teams")
+    clubs = [i["team"] for i in body["sports"][0]["leagues"][0]["teams"]]
+    if len(clubs) < 16:
+        raise RuntimeError(f"solo {len(clubs)} clubes")
+    local = {v.casefold(): k for k, v in aliases["ESPN_ALIASES"].items()}
+    photos, injuries, total, has_field, seasons = {}, {}, 0, False, set()
+    for club in clubs:
+        roster = pedir(f"{ESPN}/{slug}/teams/{club['id']}/roster")
+        athletes = [
+            a for entry in roster.get("athletes", []) for a in entry.get("items", [entry])
+        ]
+        if not athletes:
+            raise RuntimeError(f"plantilla vacía: {club['displayName']}")
+        seasons.add((roster.get("season") or {}).get("year"))
+        total += len(athletes)
+        team_photos, team_injuries = {}, []
+        for a in athletes:
+            name = a.get("displayName") or a.get("fullName")
+            if not name:
                 continue
+            shot = a.get("headshot")
+            url = shot.get("href") if isinstance(shot, dict) else shot
+            if url:
+                team_photos[name] = url
+            has_field = has_field or "injuries" in a
+            if a.get("injuries"):
+                item = a["injuries"][0]
+                team_injuries.append({
+                    "name": name, "status": str(item.get("status") or "Baja reportada"),
+                    "detail": str(item.get("shortComment") or ""),
+                })
+        names = {club["displayName"], club.get("shortDisplayName")}
+        names.add(local.get(club["displayName"].casefold()))
+        for team in filter(None, names):
+            if team_photos:
+                photos[team] = team_photos
+            if team_injuries:
+                injuries[team] = team_injuries
+    print(f"{slug}: temporada según la fuente {sorted(s for s in seasons if s) or 'no indicada'}")
+    if not has_field:
+        print(f"AVISO {slug}: la fuente no trae el campo de bajas")
+    return photos, injuries, len(clubs), total
 
-            t_slug = slugify(t_name)
-            p_key = f"{league_slug}:{t_slug}:{slugify(p_name)}"
 
-            if p_id:
-                photos_db["players"][p_key] = {
-                    "photo_url": f"https://media.api-sports.io/football/players/{p_id}.png",
-                    "source": "api-football",
-                    "player_id": p_id,
-                }
+def leer(path: Path) -> dict:
+    try:
+        data = json.loads(path.read_text(encoding="utf-8-sig"))
+    except FileNotFoundError:
+        return {}
+    if not isinstance(data, dict):
+        raise RuntimeError(f"{path.name}: se esperaba un objeto JSON; no se sobrescribe")
+    return data
 
-            entry = {
-                "name": p_name,
-                "status": player.get("type") or "Lesionado",
-                "reason": player.get("reason") or "",
-                "fixture_id": fixture.get("id"),
-                "photo_key": p_key,
-            }
-            by_team.setdefault(t_slug, []).append(entry)
 
-        injuries_db["leagues"][league_slug]["teams"] = by_team
+def escribir(path: Path, data: dict):
+    temp = path.with_suffix(".tmp")
+    temp.write_text(json.dumps(data, ensure_ascii=False, indent=1), encoding="utf-8")
+    os.replace(temp, path)
 
+
+def main() -> int:
+    DATA.mkdir(exist_ok=True)
+    aliases = app_dicts()
+    photo_path, injury_path = DATA / "player_photos.json", DATA / "injuries_cache.json"
+    old = leer(photo_path)
+    now = datetime.now(timezone.utc).isoformat(timespec="seconds")
+    photos, injuries, errors = {}, {}, []
+    for slug in ("eng.1", *ESPN_LEAGUES):
         try:
-            pl_payload = api_get(f"/players?league={league_id}&season={SEASON}&page=1", api_key)
-            for row in pl_payload.get("response", []):
-                player = row.get("player") or {}
-                p_name = player.get("name") or ""
-                photo = player.get("photo")
-                if not p_name or not photo:
-                    continue
-                for st in row.get("statistics", []):
-                    t_name = (st.get("team") or {}).get("name") or ""
-                    if not t_name:
-                        continue
-                    p_key = f"{league_slug}:{slugify(t_name)}:{slugify(p_name)}"
-                    photos_db["players"][p_key] = {
-                        "photo_url": photo,
-                        "source": "api-football-players",
-                        "player_id": player.get("id"),
-                    }
-        except Exception as exc:
-            print(f"[WARN] {league_slug} ({league_id}) players p1: {exc}")
-
-    photos_db["updated_at"] = now_iso
-    injuries_db["updated_at"] = now_iso
-
-    PHOTOS_PATH.write_text(json.dumps(photos_db, indent=2, ensure_ascii=False), encoding="utf-8")
-    INJURIES_PATH.write_text(json.dumps(injuries_db, indent=2, ensure_ascii=False), encoding="utf-8")
-    print(f"Listo: {len(photos_db['players'])} fotos guardadas.")
+            p, i, clubs, players = premier(aliases) if slug == "eng.1" else espn(slug, aliases)
+        except (RuntimeError, requests.RequestException, ValueError, KeyError,
+                IndexError, TypeError, AttributeError) as error:
+            errors.append(f"{slug}: {type(error).__name__}: {error}")
+            continue
+        count = sum(len(v) for v in p.values())
+        print(f"{slug}: {clubs} clubes, {players} jugadores, {count} entradas de foto, "
+              f"{sum(len(v) for v in i.values())} entradas de baja")
+        before = (old.get("leagues") or {}).get(slug, {}).get("teams")
+        if not count and before:
+            errors.append(f"{slug}: 0 fotos y antes había; revisa la fuente")
+        elif not count:
+            print(f"AVISO {slug}: sin campo headshot en la fuente")
+        photos[slug] = {"updated_at": now, "teams": p}
+        injuries[slug] = {"updated_at": now, "teams": i}
+    if errors:
+        print("ERROR: no se escribió nada\n- " + "\n- ".join(errors), file=sys.stderr)
+        return 1
+    # Se conservan las entradas de fotos añadidas a mano fuera de "leagues"
+    escribir(photo_path, {**old, "updated_at": now, "leagues": photos})
+    escribir(injury_path, {"updated_at": now, "leagues": injuries})
+    print("Caché actualizado")
+    return 0
 
 
 if __name__ == "__main__":
-    main()
+    sys.exit(main())
